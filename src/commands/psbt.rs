@@ -1,12 +1,16 @@
 use crate::cli::{Cli, PolicyMode, PsbtAction, PsbtArgs};
 use crate::error::AppError;
-use crate::network_retry::with_network_retry;
 use crate::output::CommandOutput;
-use crate::utils::{maybe_write_text, parse_indices, resolve_psbt_source};
-use crate::wallet_service::map_wallet_error;
-use crate::{load_wallet_session, persist_wallet_session};
+use crate::policy::{enforce_policy_for_analysis, load_effective_policy, SpendingCheckContext};
+use crate::utils::{maybe_write_text, parse_indices, resolve_psbt_source, sha256_hex};
+use crate::wallet_service::{map_wallet_error, map_zinc_error, sync_and_reconcile_live};
+use crate::{load_wallet_session, persist_wallet_session, service_config};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde_json::{json, Value};
-use zinc_core::{CreatePsbtRequest, SignOptions, ZincError, ZincWallet};
+use std::time::Duration;
+use zinc_core::ordinals::shield::{AnalysisResult, WarningLevel};
+use zinc_core::{CreatePsbtRequest, SignOptions, ZincWallet};
 
 pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> {
     let psbt_stdin = match &args.action {
@@ -27,26 +31,86 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             amount_sats,
             fee_rate,
             out_file,
+            dry_run,
         } => {
-            let mut session = load_wallet_session(cli)?;
-            let request = CreatePsbtRequest::from_parts(to, *amount_sats, *fee_rate)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            let psbt_res: Result<String, ZincError> = session.wallet.create_psbt_base64(&request);
-            let psbt = psbt_res.map_err(|e: ZincError| AppError::Internal(e.to_string()))?;
-
-            if let Some(path) = out_file {
-                maybe_write_text(Some(&path.display().to_string()), &psbt)?;
+            if !fee_rate.is_finite() || *fee_rate <= 0.0 {
+                return Err(AppError::Invalid(
+                    "--fee-rate must be a finite number greater than 0".to_string(),
+                ));
             }
-            persist_wallet_session(&mut session)?;
-            Ok(CommandOutput::PsbtCreate { psbt })
+            let request = CreatePsbtRequest::from_parts(to, *amount_sats, *fee_rate)
+                .map_err(map_zinc_error)?;
+            let mut session = load_wallet_session(cli)?;
+            let svc = service_config(cli);
+
+            // Pre-flight spending guardrail check (never bypassed by --policy-mode warn).
+            let loaded_policy = load_effective_policy(&svc)?;
+            if loaded_policy.effective.has_any_constraint() {
+                let recipients = vec![to.clone()];
+                loaded_policy.effective.enforce(&SpendingCheckContext {
+                    network: session.profile.network,
+                    is_broadcast: false,
+                    spend_sats: Some(*amount_sats),
+                    fee_sats: None,
+                    fee_rate_sat_vb: Some(*fee_rate),
+                    recipients: &recipients,
+                    touches_protected_assets: false,
+                })?;
+            }
+
+            sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
+                .await?;
+
+            let psbt = session
+                .wallet
+                .create_psbt_base64(&request)
+                .map_err(map_zinc_error)?;
+
+            // Post-build spending guardrail check against exact fee_sats and Shield outputs.
+            if loaded_policy.effective.has_any_constraint() {
+                let (_, typed_analysis, _) =
+                    analyze_psbt_with_typed_policy(&session.wallet, &psbt)?;
+                enforce_policy_for_analysis(
+                    &svc,
+                    session.profile.network,
+                    &typed_analysis,
+                    false,
+                    Some(*fee_rate),
+                    false,
+                )?;
+            }
+
+            let psbt_sha256 = compute_psbt_sha256(&psbt);
+
+            if !*dry_run {
+                if let Some(path) = out_file {
+                    maybe_write_text(Some(&path.display().to_string()), &psbt)?;
+                }
+                persist_wallet_session(&mut session)?;
+            }
+
+            Ok(CommandOutput::PsbtCreate {
+                psbt,
+                psbt_sha256,
+                dry_run: *dry_run,
+            })
         }
         PsbtAction::Analyze {
             psbt,
             psbt_file,
             psbt_stdin,
+            offline,
         } => {
             let source = resolve_psbt_source(psbt.as_deref(), psbt_file.as_deref(), *psbt_stdin)?;
-            let session = load_wallet_session(cli)?;
+            let mut session = load_wallet_session(cli)?;
+            if !*offline {
+                sync_and_reconcile_live(
+                    &mut session,
+                    cli.network_timeout_secs,
+                    cli.network_retries,
+                )
+                .await?;
+            }
             let (parsed, policy) = analyze_psbt_with_policy(&session.wallet, &source)?;
             Ok(CommandOutput::PsbtAnalyze {
                 analysis: parsed,
@@ -68,31 +132,65 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sighash,
             finalize,
             out_file,
+            dry_run,
         } => {
             let source = resolve_psbt_source(psbt.as_deref(), psbt_file.as_deref(), *psbt_stdin)?;
             let mut session = load_wallet_session(cli)?;
             session.require_seed_mode()?;
-            let (analysis, policy) = analyze_psbt_with_policy(&session.wallet, &source)?;
+            sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
+                .await?;
+
+            let (analysis, typed_analysis, policy) =
+                analyze_psbt_with_typed_policy(&session.wallet, &source)?;
+            // Enforce SpendingPolicy unconditionally BEFORE signing (never bypassed by --policy-mode warn).
+            enforce_policy_for_analysis(
+                &service_config(cli),
+                session.profile.network,
+                &typed_analysis,
+                false,
+                None,
+                false,
+            )?;
             enforce_policy_mode(cli, &policy)?;
             let sign_input_indices = parse_indices(sign_inputs.as_deref())?;
+
+            if *dry_run {
+                let psbt_sha256 = compute_psbt_sha256(&source);
+                return Ok(CommandOutput::PsbtSign {
+                    psbt: source,
+                    psbt_sha256,
+                    dry_run: true,
+                    safe_to_send: policy.safe_to_send,
+                    inscription_risk: policy.inscription_risk.to_string(),
+                    policy_reasons: policy.policy_reasons.clone(),
+                    analysis,
+                });
+            }
+
             let options = SignOptions {
                 sign_inputs: if sign_input_indices.is_empty() {
                     None
                 } else {
                     Some(sign_input_indices)
                 },
+                signing_addresses: None,
                 sighash: *sighash,
                 finalize: *finalize,
             };
-            let signed_res: Result<String, String> =
-                session.wallet.sign_psbt(&source, Some(options));
-            let signed = signed_res.map_err(|e| AppError::Invalid(e.clone()))?;
+            let signed = session
+                .wallet
+                .sign_psbt(&source, Some(options))
+                .map_err(map_wallet_error)?;
+            let psbt_sha256 = compute_psbt_sha256(&signed);
+
             if let Some(path) = out_file {
                 maybe_write_text(Some(&path.display().to_string()), &signed)?;
             }
             persist_wallet_session(&mut session)?;
             Ok(CommandOutput::PsbtSign {
                 psbt: signed,
+                psbt_sha256,
+                dry_run: false,
                 safe_to_send: policy.safe_to_send,
                 inscription_risk: policy.inscription_risk.to_string(),
                 policy_reasons: policy.policy_reasons.clone(),
@@ -103,28 +201,60 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             psbt,
             psbt_file,
             psbt_stdin,
+            dry_run,
         } => {
             let source = resolve_psbt_source(psbt.as_deref(), psbt_file.as_deref(), *psbt_stdin)?;
             let mut session = load_wallet_session(cli)?;
             session.require_seed_mode()?;
-            let (analysis, policy) = analyze_psbt_with_policy(&session.wallet, &source)?;
-            enforce_policy_mode(cli, &policy)?;
-            let esplora_url = session.profile.esplora_url.clone();
-            let txid: String =
-                with_network_retry(cli, "psbt broadcast", &mut session.wallet, |wallet| {
-                    let url = esplora_url.clone();
-                    let psbt_source = source.clone();
-                    Box::pin(async move {
-                        wallet
-                            .broadcast(&psbt_source, &url)
-                            .await
-                            .map_err(map_wallet_error)
-                    })
-                })
+            sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
                 .await?;
+
+            let (analysis, typed_analysis, policy) =
+                analyze_psbt_with_typed_policy(&session.wallet, &source)?;
+            // Enforce SpendingPolicy unconditionally BEFORE broadcasting (never bypassed by --policy-mode warn).
+            enforce_policy_for_analysis(
+                &service_config(cli),
+                session.profile.network,
+                &typed_analysis,
+                true,
+                None,
+                false,
+            )?;
+            enforce_policy_mode(cli, &policy)?;
+            let psbt_sha256 = compute_psbt_sha256(&source);
+
+            if *dry_run {
+                let preview_txid = extract_psbt_txid(&source)?;
+                return Ok(CommandOutput::PsbtBroadcast {
+                    txid: preview_txid,
+                    psbt_sha256,
+                    dry_run: true,
+                    safe_to_send: policy.safe_to_send,
+                    inscription_risk: policy.inscription_risk.to_string(),
+                    policy_reasons: policy.policy_reasons.clone(),
+                    analysis,
+                });
+            }
+
+            // Do NOT wrap wallet.broadcast() in outer with_network_retry:
+            // zinc-core already performs single-broadcast ambiguous reconciliation safely.
+            let esplora_url = session.runtime_esplora_url.clone();
+            let timeout_secs = cli.network_timeout_secs.max(1);
+            let txid = tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                session.wallet.broadcast(&source, &esplora_url),
+            )
+            .await
+            .map_err(|_| {
+                AppError::Network(format!("psbt broadcast timed out after {timeout_secs}s"))
+            })?
+            .map_err(map_wallet_error)?;
+
             persist_wallet_session(&mut session)?;
             Ok(CommandOutput::PsbtBroadcast {
                 txid,
+                psbt_sha256,
+                dry_run: false,
                 safe_to_send: policy.safe_to_send,
                 inscription_risk: policy.inscription_risk.to_string(),
                 policy_reasons: policy.policy_reasons.clone(),
@@ -134,72 +264,134 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
     }
 }
 
+pub(crate) fn compute_psbt_sha256(psbt_base64: &str) -> String {
+    let trimmed = psbt_base64.trim();
+    match B64.decode(trimmed) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(_) => sha256_hex(trimmed.as_bytes()),
+    }
+}
+
+fn extract_psbt_txid(psbt_base64: &str) -> Result<String, AppError> {
+    let bytes = B64
+        .decode(psbt_base64.trim())
+        .map_err(|e| AppError::Invalid(format!("Invalid base64: {e}")))?;
+    let psbt = bitcoin::psbt::Psbt::deserialize(&bytes)
+        .map_err(|e| AppError::Invalid(format!("Invalid PSBT: {e}")))?;
+    let tx = psbt
+        .extract_tx()
+        .map_err(|e| AppError::Invalid(format!("Failed to extract finalized tx: {e}")))?;
+    Ok(tx.compute_txid().to_string())
+}
+
 pub(crate) struct PsbtPolicyDecision {
     pub safe_to_send: bool,
     pub inscription_risk: &'static str,
     pub policy_reasons: Vec<String>,
 }
 
-pub(crate) fn derive_psbt_policy(analysis: &Value) -> PsbtPolicyDecision {
-    let warning_level = analysis
-        .get("warning_level")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_ascii_lowercase();
-
-    let inscriptions_burned = analysis
-        .get("inscriptions_burned")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let warnings: Vec<String> = analysis
-        .get("warnings")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
+pub(crate) fn derive_psbt_policy(analysis: &AnalysisResult) -> PsbtPolicyDecision {
     let mut policy_reasons = Vec::new();
-    if inscriptions_burned {
-        policy_reasons.push("analysis indicates inscriptions may be burned".to_string());
+    let mut has_danger = matches!(analysis.warning_level, WarningLevel::Danger);
+    let mut has_warn = matches!(analysis.warning_level, WarningLevel::Warn);
+
+    if !analysis.inscriptions_burned.is_empty() {
+        has_danger = true;
+        policy_reasons.push(format!(
+            "inscriptions would be burned: {}",
+            analysis.inscriptions_burned.join(", ")
+        ));
     }
-    if warning_level == "high" || warning_level == "critical" {
-        policy_reasons.push(format!("warning_level={warning_level}"));
+
+    if !analysis.rare_sats_burned.is_empty() {
+        has_danger = true;
+        policy_reasons.push(format!(
+            "{} rare sat(s) would be burned",
+            analysis.rare_sats_burned.len()
+        ));
     }
-    for warning in &warnings {
-        let lower = warning.to_ascii_lowercase();
-        if lower.contains("burn") || lower.contains("inscription") || lower.contains("unsafe") {
+
+    if let Some(runes) = &analysis.rune_actions {
+        if runes.is_cenotaph {
+            has_danger = true;
+            let detail = runes
+                .cenotaph_flaw
+                .as_deref()
+                .map(|f| format!(" ({f})"))
+                .unwrap_or_default();
+            policy_reasons.push(format!(
+                "runestone is a cenotaph: all input runes would be burned{detail}"
+            ));
+        }
+        if !runes.burned.is_empty() {
+            has_danger = true;
+            policy_reasons.push(format!(
+                "{} rune balance(s) would be burned",
+                runes.burned.len()
+            ));
+        }
+        if runes.default_transfer_without_runestone {
+            has_warn = true;
+            policy_reasons.push(
+                "inputs hold runes without a runestone (default transfer to first non-OP_RETURN output)"
+                    .to_string(),
+            );
+        }
+        if runes.mint_amount_unknown {
+            has_warn = true;
+            policy_reasons.push("rune mint amount is unknown offline".to_string());
+        }
+    }
+
+    if !analysis.sat_flow_reliable {
+        has_warn = true;
+        policy_reasons.push("sat flow is unreliable (missing prevout values)".to_string());
+    }
+
+    if !analysis.assets_verified {
+        has_warn = true;
+        policy_reasons.push("wallet ordinals/runes asset state is unverified".to_string());
+    }
+
+    for finding in &analysis.findings {
+        match finding.severity {
+            WarningLevel::Danger => {
+                has_danger = true;
+                policy_reasons.push(format!("finding:{:?} (danger)", finding.code));
+            }
+            WarningLevel::Warn => {
+                has_warn = true;
+                policy_reasons.push(format!("finding:{:?} (warn)", finding.code));
+            }
+            WarningLevel::Safe => {}
+        }
+    }
+
+    for warning in &analysis.warnings {
+        if !warning.trim().is_empty() {
             policy_reasons.push(warning.clone());
         }
     }
+
     policy_reasons.sort();
     policy_reasons.dedup();
 
-    let inscription_risk = if inscriptions_burned || warning_level == "critical" {
+    let inscription_risk = if has_danger {
         "high"
-    } else if warning_level == "high" {
+    } else if !analysis.sat_flow_reliable || !analysis.assets_verified {
         "medium"
-    } else if warning_level == "moderate"
-        || warning_level == "warning"
-        || !policy_reasons.is_empty()
-    {
+    } else if has_warn || !policy_reasons.is_empty() {
         "low"
-    } else if warning_level == "none" || warning_level == "safe" {
-        "none"
     } else {
-        "unknown"
+        "none"
     };
 
-    let safe_to_send = !inscriptions_burned
-        && warning_level != "critical"
-        && !warnings
-            .iter()
-            .any(|w| w.to_ascii_lowercase().contains("burn"));
+    let safe_to_send = !has_danger
+        && !has_warn
+        && analysis.sat_flow_reliable
+        && analysis.assets_verified
+        && analysis.inscriptions_burned.is_empty()
+        && analysis.rare_sats_burned.is_empty();
 
     PsbtPolicyDecision {
         safe_to_send,
@@ -208,15 +400,24 @@ pub(crate) fn derive_psbt_policy(analysis: &Value) -> PsbtPolicyDecision {
     }
 }
 
+pub(crate) fn analyze_psbt_with_typed_policy(
+    wallet: &ZincWallet,
+    source: &str,
+) -> Result<(Value, AnalysisResult, PsbtPolicyDecision), AppError> {
+    let analysis_json = wallet.analyze_psbt(source).map_err(map_wallet_error)?;
+    let typed: AnalysisResult = serde_json::from_str(&analysis_json)
+        .map_err(|e| AppError::Internal(format!("invalid Shield AnalysisResult json: {e}")))?;
+    let parsed: Value = serde_json::from_str(&analysis_json)
+        .map_err(|e| AppError::Internal(format!("invalid analysis json: {e}")))?;
+    let policy = derive_psbt_policy(&typed);
+    Ok((parsed, typed, policy))
+}
+
 pub(crate) fn analyze_psbt_with_policy(
     wallet: &ZincWallet,
     source: &str,
 ) -> Result<(Value, PsbtPolicyDecision), AppError> {
-    let analysis_res: Result<String, String> = wallet.analyze_psbt(source);
-    let analysis = analysis_res.map_err(|e| AppError::Invalid(e.clone()))?;
-    let parsed: Value = serde_json::from_str(&analysis)
-        .map_err(|e| AppError::Invalid(format!("invalid analysis json: {e}")))?;
-    let policy = derive_psbt_policy(&parsed);
+    let (parsed, _, policy) = analyze_psbt_with_typed_policy(wallet, source)?;
     Ok((parsed, policy))
 }
 
@@ -224,11 +425,15 @@ fn strict_mode_should_block(policy: &PsbtPolicyDecision) -> bool {
     if !policy.safe_to_send {
         return true;
     }
-    matches!(policy.inscription_risk, "medium" | "high" | "unknown")
+    matches!(
+        policy.inscription_risk,
+        "low" | "medium" | "high" | "unknown"
+    )
 }
 
 pub(crate) fn enforce_policy_mode(cli: &Cli, policy: &PsbtPolicyDecision) -> Result<(), AppError> {
-    if matches!(cli.policy_mode, PolicyMode::Strict) && strict_mode_should_block(policy) {
+    if matches!(cli.effective_policy_mode(), PolicyMode::Strict) && strict_mode_should_block(policy)
+    {
         let reasons = if policy.policy_reasons.is_empty() {
             "no explicit policy reasons returned".to_string()
         } else {
@@ -245,51 +450,128 @@ pub(crate) fn enforce_policy_mode(cli: &Cli, policy: &PsbtPolicyDecision) -> Res
 #[cfg(test)]
 mod tests {
     use super::{derive_psbt_policy, strict_mode_should_block};
-    use serde_json::json;
+    use std::collections::HashMap;
+    use zinc_core::ordinals::runes::{RuneActions, RuneAmount};
+    use zinc_core::ordinals::shield::{AnalysisResult, RareSatInfo, WarningLevel};
+    use zinc_core::review_facts::{FindingCode, ReviewFindingV1};
+
+    fn clean_analysis() -> AnalysisResult {
+        AnalysisResult {
+            wallet_bound: None,
+            warning_level: WarningLevel::Safe,
+            new_inscriptions: vec![],
+            inscriptions_burned: vec![],
+            inscription_destinations: HashMap::new(),
+            fee_sats: 250,
+            warnings: vec![],
+            findings: vec![],
+            inputs: vec![],
+            outputs: vec![],
+            rare_sats_burned: vec![],
+            rune_actions: None,
+            fee_rate_sat_vb: Some(2.0),
+            sat_flow_reliable: true,
+            assets_verified: true,
+            unconfirmed_delivery: None,
+        }
+    }
 
     #[test]
-    fn test_derive_psbt_policy_blocks_burn_risk() {
-        let analysis = json!({
-            "warning_level": "critical",
-            "inscriptions_burned": true,
-            "warnings": ["Would burn inscription UTXO"]
+    fn clean_verified_analysis_is_safe_and_passes_strict() {
+        let policy = derive_psbt_policy(&clean_analysis());
+        assert!(policy.safe_to_send);
+        assert_eq!(policy.inscription_risk, "none");
+        assert!(policy.policy_reasons.is_empty());
+        assert!(!strict_mode_should_block(&policy));
+    }
+
+    #[test]
+    fn inscription_burn_is_high_risk_and_blocked() {
+        let mut analysis = clean_analysis();
+        analysis.warning_level = WarningLevel::Danger;
+        analysis.inscriptions_burned = vec!["abc123i0".to_string()];
+
+        let policy = derive_psbt_policy(&analysis);
+        assert!(!policy.safe_to_send);
+        assert_eq!(policy.inscription_risk, "high");
+        assert!(policy.policy_reasons.iter().any(|r| r.contains("abc123i0")));
+        assert!(strict_mode_should_block(&policy));
+    }
+
+    #[test]
+    fn rare_sat_burn_is_high_risk() {
+        let mut analysis = clean_analysis();
+        analysis.rare_sats_burned = vec![RareSatInfo {
+            number: 50_000_000,
+            offset: 0,
+            rarity: "uncommon".to_string(),
+            inscriptions: vec![],
+        }];
+
+        let policy = derive_psbt_policy(&analysis);
+        assert!(!policy.safe_to_send);
+        assert_eq!(policy.inscription_risk, "high");
+        assert!(strict_mode_should_block(&policy));
+    }
+
+    #[test]
+    fn rune_cenotaph_or_burn_is_high_risk() {
+        let mut cenotaph = clean_analysis();
+        cenotaph.rune_actions = Some(RuneActions {
+            has_runestone: true,
+            is_cenotaph: true,
+            cenotaph_flaw: Some("invalid_script".to_string()),
+            ..RuneActions::default()
+        });
+        let p1 = derive_psbt_policy(&cenotaph);
+        assert!(!p1.safe_to_send);
+        assert_eq!(p1.inscription_risk, "high");
+
+        let mut burned = clean_analysis();
+        burned.rune_actions = Some(RuneActions {
+            has_runestone: true,
+            burned: vec![RuneAmount {
+                rune_id: "840000:1".to_string(),
+                amount: "100".to_string(),
+                name: None,
+                divisibility: None,
+                symbol: None,
+            }],
+            ..RuneActions::default()
+        });
+        let p2 = derive_psbt_policy(&burned);
+        assert!(!p2.safe_to_send);
+        assert_eq!(p2.inscription_risk, "high");
+    }
+
+    #[test]
+    fn unverified_assets_or_unreliable_sat_flow_block_strict_mode() {
+        let mut unverified = clean_analysis();
+        unverified.assets_verified = false;
+        let p1 = derive_psbt_policy(&unverified);
+        assert!(!p1.safe_to_send);
+        assert_eq!(p1.inscription_risk, "medium");
+        assert!(strict_mode_should_block(&p1));
+
+        let mut unreliable = clean_analysis();
+        unreliable.sat_flow_reliable = false;
+        let p2 = derive_psbt_policy(&unreliable);
+        assert!(!p2.safe_to_send);
+        assert_eq!(p2.inscription_risk, "medium");
+        assert!(strict_mode_should_block(&p2));
+    }
+
+    #[test]
+    fn findings_escalate_risk_correctly() {
+        let mut analysis = clean_analysis();
+        analysis.findings.push(ReviewFindingV1 {
+            code: FindingCode::AnyoneCanPay,
+            severity: WarningLevel::Danger,
+            input_index: Some(0),
         });
         let policy = derive_psbt_policy(&analysis);
         assert!(!policy.safe_to_send);
         assert_eq!(policy.inscription_risk, "high");
-        assert!(!policy.policy_reasons.is_empty());
-    }
-
-    #[test]
-    fn test_derive_psbt_policy_allows_clean_send() {
-        let analysis = json!({
-            "warning_level": "none",
-            "inscriptions_burned": false,
-            "warnings": []
-        });
-        let policy = derive_psbt_policy(&analysis);
-        assert!(policy.safe_to_send);
-        assert_eq!(policy.inscription_risk, "none");
-        assert!(policy.policy_reasons.is_empty());
-    }
-
-    #[test]
-    fn test_strict_mode_blocks_unknown_or_higher_risk() {
-        let unknown = json!({
-            "warning_level": "unknown",
-            "inscriptions_burned": false,
-            "warnings": []
-        });
-        let medium = json!({
-            "warning_level": "high",
-            "inscriptions_burned": false,
-            "warnings": []
-        });
-
-        let policy_unknown = derive_psbt_policy(&unknown);
-        let policy_medium = derive_psbt_policy(&medium);
-
-        assert!(strict_mode_should_block(&policy_unknown));
-        assert!(strict_mode_should_block(&policy_medium));
+        assert!(strict_mode_should_block(&policy));
     }
 }

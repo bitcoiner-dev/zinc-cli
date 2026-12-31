@@ -1,4 +1,6 @@
-use crate::config::{PersistedConfig, Profile, ServiceConfig};
+use crate::config::{
+    default_esplora_url, default_ord_url, NetworkArg, PersistedConfig, Profile, ServiceConfig,
+};
 use std::fmt;
 use zinc_core::{AddressScheme, Network, PaymentAddressType};
 
@@ -40,7 +42,7 @@ impl<'a> ConfigResolver<'a> {
     }
 
     pub fn resolve_network(&self, profile: Option<&Profile>) -> ResolvedValue<Network> {
-        // Priority 1: Explicit CLI
+        // Priority 1: Explicit CLI / ZINC_CLI_NETWORK env var
         if self.service.explicit_network {
             if let Some(net_str) = self.service.network_override {
                 if let Ok(net) = crate::utils::parse_network(net_str) {
@@ -70,15 +72,15 @@ impl<'a> ConfigResolver<'a> {
             }
         }
 
-        // Priority 4: Default fallback
+        // Priority 4: Default fallback (Bitcoin mainnet)
         ResolvedValue {
-            value: Network::Regtest,
+            value: Network::Bitcoin,
             source: ConfigSource::Default,
         }
     }
 
     pub fn resolve_scheme(&self, profile: Option<&Profile>) -> ResolvedValue<AddressScheme> {
-        // Priority 1: Explicit CLI
+        // Priority 1: Explicit CLI / ZINC_CLI_SCHEME env var
         if let Some(scheme_str) = self.service.scheme_override {
             if let Ok(scheme) = crate::utils::parse_scheme(scheme_str) {
                 return ResolvedValue {
@@ -117,7 +119,7 @@ impl<'a> ConfigResolver<'a> {
         &self,
         profile: Option<&Profile>,
     ) -> ResolvedValue<PaymentAddressType> {
-        // Priority 1: Explicit CLI
+        // Priority 1: Explicit CLI / ZINC_CLI_PAYMENT_ADDRESS_TYPE env var
         if let Some(payment_type_str) = self.service.payment_address_type_override {
             if let Ok(payment_type) = crate::utils::parse_payment_address_type(payment_type_str) {
                 return ResolvedValue {
@@ -152,11 +154,15 @@ impl<'a> ConfigResolver<'a> {
         }
     }
 
-    pub fn resolve_pulse_url(&self, profile: Option<&Profile>) -> ResolvedValue<String> {
-        // Priority 1: Explicit CLI
+    pub fn resolve_esplora_url(
+        &self,
+        profile: Option<&Profile>,
+        network: NetworkArg,
+    ) -> ResolvedValue<String> {
+        // Priority 1: Explicit CLI / ZINC_CLI_ESPLORA_URL env var
         if let Some(url) = self
             .service
-            .pulse_url_override
+            .esplora_url_override
             .map(str::trim)
             .filter(|url| !url.is_empty())
         {
@@ -168,10 +174,10 @@ impl<'a> ConfigResolver<'a> {
 
         // Priority 2: Profile
         if let Some(profile) = profile {
-            let profile_url = profile.pulse_url.trim();
-            if !profile_url.is_empty() {
+            let trimmed = profile.esplora_url.trim();
+            if !trimmed.is_empty() {
                 return ResolvedValue {
-                    value: profile_url.to_string(),
+                    value: trimmed.to_string(),
                     source: ConfigSource::Profile,
                 };
             }
@@ -180,7 +186,7 @@ impl<'a> ConfigResolver<'a> {
         // Priority 3: Global Config
         if let Some(url) = self
             .persisted
-            .pulse_url
+            .esplora_url
             .as_deref()
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -191,12 +197,59 @@ impl<'a> ConfigResolver<'a> {
             };
         }
 
-        // Priority 4: Default fallback (regtest only, otherwise empty)
-        let network = self.resolve_network(profile).value;
-        let default_url = crate::config::default_pulse_url(network.into());
-
+        // Priority 4: Default for network
         ResolvedValue {
-            value: default_url.to_string(),
+            value: default_esplora_url(network).to_string(),
+            source: ConfigSource::Default,
+        }
+    }
+
+    pub fn resolve_ord_url(
+        &self,
+        profile: Option<&Profile>,
+        network: NetworkArg,
+    ) -> ResolvedValue<String> {
+        // Priority 1: Explicit CLI / ZINC_CLI_ORD_URL env var
+        if let Some(url) = self
+            .service
+            .ord_url_override
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return ResolvedValue {
+                value: url.to_string(),
+                source: ConfigSource::ExplicitCli,
+            };
+        }
+
+        // Priority 2: Profile
+        if let Some(profile) = profile {
+            let trimmed = profile.ord_url.trim();
+            if !trimmed.is_empty() {
+                return ResolvedValue {
+                    value: trimmed.to_string(),
+                    source: ConfigSource::Profile,
+                };
+            }
+        }
+
+        // Priority 3: Global Config
+        if let Some(url) = self
+            .persisted
+            .ord_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return ResolvedValue {
+                value: url.to_string(),
+                source: ConfigSource::GlobalConfig,
+            };
+        }
+
+        // Priority 4: Default for network
+        ResolvedValue {
+            value: default_ord_url(network).to_string(),
             source: ConfigSource::Default,
         }
     }
@@ -207,19 +260,21 @@ mod tests {
     use super::{ConfigResolver, ConfigSource};
     use crate::config::{
         default_gap_limit, default_scan_depth, NetworkArg, PaymentAddressTypeArg, PersistedConfig,
-        Profile, ProfileModeArg, SchemeArg, ServiceConfig,
+        Profile, ProfileModeArg, SchemeArg, ServiceConfig, PROFILE_VERSION,
     };
     use std::collections::BTreeMap;
     use std::path::Path;
-    use zinc_core::PaymentAddressType;
+    use zinc_core::{Network, PaymentAddressType};
 
-    fn service_config<'a>(override_payment_type: Option<&'a str>) -> ServiceConfig<'a> {
+    fn service_config(override_payment_type: Option<&str>) -> ServiceConfig<'_> {
         ServiceConfig {
             data_dir: Some(Path::new("/tmp")),
             profile: "default",
             password_env: "ZINC_WALLET_PASSWORD",
             password_stdin: false,
             password_override: None,
+            vault_key_env: None,
+            vault_key_file: None,
             agent: false,
             network_override: None,
             explicit_network: false,
@@ -227,26 +282,25 @@ mod tests {
             payment_address_type_override: override_payment_type,
             esplora_url_override: None,
             ord_url_override: None,
-            pulse_url_override: None,
-            pulse_api_token_override: None,
             ascii_mode: false,
         }
     }
 
     fn profile(payment_address_type: PaymentAddressTypeArg) -> Profile {
         Profile {
-            version: 1,
+            version: PROFILE_VERSION,
             scan_policy_version: 1,
-            network: NetworkArg::Regtest,
+            network: NetworkArg::Signet,
             scheme: SchemeArg::Dual,
             payment_address_type,
             account_index: 0,
-            esplora_url: "https://esplora-rt.exittheloop.com".to_string(),
-            ord_url: "https://ord-rt.exittheloop.com".to_string(),
-            pulse_url: "http://localhost:8080".to_string(),
+            esplora_url: "https://esplora-signet.zincwallet.app".to_string(),
+            ord_url: "https://ord-signet.zincwallet.app".to_string(),
             bitcoin_cli: "bitcoin-cli".to_string(),
             bitcoin_cli_args: vec!["-regtest".to_string()],
             encrypted_mnemonic: Some("encrypted".to_string()),
+            vault_key: None,
+            has_passphrase: false,
             mode: ProfileModeArg::Seed,
             taproot_xpub: None,
             payment_xpub: None,
@@ -255,14 +309,25 @@ mod tests {
             address_scan_depth: default_scan_depth(),
             accounts: BTreeMap::new(),
             updated_at_unix: 1,
-            pulse_session: None,
         }
     }
 
     #[test]
+    fn default_network_is_bitcoin_mainnet() {
+        let persisted = PersistedConfig::default();
+        let cfg = service_config(None);
+        let resolver = ConfigResolver::new(&persisted, &cfg);
+        let net = resolver.resolve_network(None);
+        assert_eq!(net.value, Network::Bitcoin);
+        assert_eq!(net.source, ConfigSource::Default);
+    }
+
+    #[test]
     fn resolve_payment_address_type_prefers_cli_override() {
-        let mut persisted = PersistedConfig::default();
-        persisted.payment_address_type = Some("legacy".to_string());
+        let persisted = PersistedConfig {
+            payment_address_type: Some("legacy".to_string()),
+            ..PersistedConfig::default()
+        };
         let cfg = service_config(Some("nested"));
         let resolver = ConfigResolver::new(&persisted, &cfg);
         let result =
@@ -273,8 +338,10 @@ mod tests {
 
     #[test]
     fn resolve_payment_address_type_uses_profile_then_persisted_then_default() {
-        let mut persisted = PersistedConfig::default();
-        persisted.payment_address_type = Some("legacy".to_string());
+        let persisted = PersistedConfig {
+            payment_address_type: Some("legacy".to_string()),
+            ..PersistedConfig::default()
+        };
         let cfg = service_config(None);
         let resolver = ConfigResolver::new(&persisted, &cfg);
 
@@ -295,83 +362,44 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pulse_url_returns_empty_on_mainnet_by_default() {
-        let mut persisted = PersistedConfig::default();
-        persisted.network = Some("bitcoin".to_string());
-        let cfg = service_config(None);
-        let resolver = ConfigResolver::new(&persisted, &cfg);
-
-        let result = resolver.resolve_pulse_url(None);
-        assert_eq!(result.value, "");
-        assert_eq!(result.source, ConfigSource::Default);
-    }
-
-    #[test]
-    fn resolve_pulse_url_returns_localhost_on_regtest_by_default() {
-        let persisted = PersistedConfig::default();
-        let cfg = service_config(None);
-        let resolver = ConfigResolver::new(&persisted, &cfg);
-
-        let result = resolver.resolve_pulse_url(None);
-        assert_eq!(result.value, "http://localhost:8080");
-        assert_eq!(result.source, ConfigSource::Default);
-    }
-
-    #[test]
-    fn resolve_pulse_url_skips_empty_profile_and_uses_global() {
-        let mut persisted = PersistedConfig::default();
-        persisted.pulse_url = Some("https://pulse.example".to_string());
-        let cfg = service_config(None);
-        let resolver = ConfigResolver::new(&persisted, &cfg);
-
-        let mut prof = profile(PaymentAddressTypeArg::Native);
-        prof.pulse_url = "   ".to_string();
-
-        let result = resolver.resolve_pulse_url(Some(&prof));
-        assert_eq!(result.value, "https://pulse.example");
-        assert_eq!(result.source, ConfigSource::GlobalConfig);
-    }
-
-    #[test]
-    fn resolve_pulse_url_skips_empty_global_and_uses_default() {
-        let mut persisted = PersistedConfig::default();
-        persisted.pulse_url = Some("   ".to_string());
-        let cfg = service_config(None);
-        let resolver = ConfigResolver::new(&persisted, &cfg);
-
-        let result = resolver.resolve_pulse_url(None);
-        assert_eq!(result.value, "http://localhost:8080");
-        assert_eq!(result.source, ConfigSource::Default);
-    }
-
-    #[test]
-    fn resolve_pulse_url_cli_override_wins_and_is_trimmed() {
-        let mut persisted = PersistedConfig::default();
-        persisted.pulse_url = Some("https://global.example".to_string());
-        let mut prof = profile(PaymentAddressTypeArg::Native);
-        prof.pulse_url = "https://profile.example".to_string();
-
-        let cfg = ServiceConfig {
-            data_dir: Some(Path::new("/tmp")),
-            profile: "default",
-            password_env: "ZINC_WALLET_PASSWORD",
-            password_stdin: false,
-            password_override: None,
-            agent: false,
-            network_override: None,
-            explicit_network: false,
-            scheme_override: None,
-            payment_address_type_override: None,
-            esplora_url_override: None,
-            ord_url_override: None,
-            pulse_url_override: Some("  https://cli.example  "),
-            pulse_api_token_override: None,
-            ascii_mode: false,
+    fn resolve_endpoints_follow_cli_profile_global_default_precedence() {
+        let persisted = PersistedConfig {
+            esplora_url: Some("https://global-esplora.example".to_string()),
+            ord_url: Some("https://global-ord.example".to_string()),
+            ..PersistedConfig::default()
         };
+        let prof = profile(PaymentAddressTypeArg::Native);
 
+        let mut cfg = service_config(None);
+        cfg.esplora_url_override = Some("https://cli-esplora.example");
         let resolver = ConfigResolver::new(&persisted, &cfg);
-        let result = resolver.resolve_pulse_url(Some(&prof));
-        assert_eq!(result.value, "https://cli.example");
-        assert_eq!(result.source, ConfigSource::ExplicitCli);
+        assert_eq!(
+            resolver
+                .resolve_esplora_url(Some(&prof), NetworkArg::Signet)
+                .value,
+            "https://cli-esplora.example"
+        );
+        // Without CLI override, profile wins over global config.
+        assert_eq!(
+            resolver
+                .resolve_ord_url(Some(&prof), NetworkArg::Signet)
+                .value,
+            "https://ord-signet.zincwallet.app"
+        );
+        // Without profile, global config wins over default.
+        assert_eq!(
+            resolver.resolve_ord_url(None, NetworkArg::Bitcoin).value,
+            "https://global-ord.example"
+        );
+        // Without profile or global config, default wins.
+        let empty = PersistedConfig::default();
+        let default_svc = service_config(None);
+        let default_resolver = ConfigResolver::new(&empty, &default_svc);
+        assert_eq!(
+            default_resolver
+                .resolve_esplora_url(None, NetworkArg::Bitcoin)
+                .value,
+            "https://esplora.zincwallet.app"
+        );
     }
 }

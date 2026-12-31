@@ -2,32 +2,29 @@ mod cli;
 mod commands;
 mod config;
 mod config_resolver;
-#[cfg(feature = "ui")]
-mod dashboard;
 mod error;
 mod lock;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod network_retry;
 mod output;
 mod paths;
+mod policy;
 mod presenter;
-mod pulse_auth_client;
-mod pulse_auth_resolver;
-#[cfg(feature = "ui")]
-mod ui;
 mod utils;
+mod vault_v3;
 mod wallet_service;
-mod wizard;
 
 use crate::cli::{Cli, Command, PolicyMode};
 use crate::config::load_persisted_config;
 use crate::error::AppError;
-use crate::utils::{env_bool, env_non_empty};
-use clap::Parser;
+use crate::utils::{env_bool, env_non_empty, sha256_hex};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches};
 use is_terminal::IsTerminal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,9 +33,7 @@ use supports_unicode::{self, Stream};
 use zeroize::Zeroizing;
 
 pub use wallet_service::{
-    default_bitcoin_cli as svc_default_bitcoin_cli,
-    default_bitcoin_cli_args as svc_default_bitcoin_cli_args, home_dir as svc_home_dir,
-    load_wallet_session as svc_load_wallet_session, now_unix as svc_now_unix, now_unix,
+    load_wallet_session as svc_load_wallet_session, now_unix,
     persist_wallet_session as svc_persist_wallet_session,
     profile_lock_path as svc_profile_lock_path, profile_path as svc_profile_path,
     read_lock_metadata as svc_read_lock_metadata, read_profile as svc_read_profile,
@@ -55,6 +50,8 @@ const GLOBAL_FLAGS: &[&str] = &[
     "--yes",
     "--password-env",
     "--password-stdin",
+    "--vault-key-env",
+    "--vault-key-file",
     "--reveal",
     "--data-dir",
     "--profile",
@@ -63,19 +60,15 @@ const GLOBAL_FLAGS: &[&str] = &[
     "--payment-address-type",
     "--esplora-url",
     "--ord-url",
-    "--pulse-url",
-    "--pulse-api-token",
     "--ascii",
-    "--no-images",
     "--correlation-id",
     "--log-json",
     "--idempotency-key",
     "--network-timeout-secs",
     "--network-retries",
     "--policy-mode",
-    "--thumb",
-    "--no-thumb",
 ];
+
 const COMMAND_LIST: &[&str] = &[
     "setup",
     "config show",
@@ -85,25 +78,25 @@ const COMMAND_LIST: &[&str] = &[
     "wallet import",
     "wallet info",
     "wallet reveal-mnemonic",
+    "wallet migrate",
     "sync chain",
     "sync ordinals",
     "address taproot",
     "address payment",
     "balance",
+    "utxo list",
+    "rune list",
+    "rune send",
+    "message sign",
+    "message verify",
+    "policy show",
+    "schema",
     "tx list",
+    "inscription list",
     "psbt create",
     "psbt analyze",
     "psbt sign",
     "psbt broadcast",
-    "offer create",
-    "offer publish",
-    "offer discover",
-    "offer submit-ord",
-    "offer list-ord",
-    "offer accept",
-    "insight search",
-    "insight appraise",
-    "pulse login",
     "account list",
     "account use",
     "wait tx-confirmed",
@@ -120,127 +113,151 @@ const COMMAND_LIST: &[&str] = &[
     "version",
 ];
 
+#[derive(Debug, Default, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+struct CliExplicitFlags {
+    agent: bool,
+    ascii: bool,
+    log_json: bool,
+    network: bool,
+    network_timeout_secs: bool,
+    network_retries: bool,
+    policy_mode: bool,
+}
+
+impl CliExplicitFlags {
+    fn from_matches(matches: &clap::ArgMatches) -> Self {
+        let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+        Self {
+            agent: is_cli("agent"),
+            ascii: is_cli("ascii"),
+            log_json: is_cli("log_json"),
+            network: is_cli("network"),
+            network_timeout_secs: is_cli("network_timeout_secs"),
+            network_retries: is_cli("network_retries"),
+            policy_mode: is_cli("policy_mode"),
+        }
+    }
+}
+
+fn exit_with_error(
+    err: AppError,
+    cli_opt: Option<&Cli>,
+    args: &[String],
+    is_agent: bool,
+    log_json: bool,
+    correlation_id: &str,
+    started_at_unix_ms: u128,
+) -> ! {
+    let command_name = infer_command_name_from_args(args);
+    let exit_code = err.exit_code();
+    let duration_ms = now_unix_ms().saturating_sub(started_at_unix_ms);
+
+    emit_structured_log_line(
+        log_json,
+        correlation_id,
+        &command_name,
+        "command_error",
+        json!({
+            "ok": false,
+            "duration_ms": duration_ms,
+            "error_type": err.tag(),
+            "error_code": err.code(),
+            "retryable": err.retryable(),
+            "exit_code": exit_code,
+            "message": err.to_string(),
+        }),
+    );
+
+    if is_agent {
+        let envelope = if let Some(cli) = cli_opt {
+            wrap_envelope(Err(err), cli)
+        } else {
+            let msg = remap_suggestions(err.to_string());
+            json!({
+                "ok": false,
+                "schema_version": SCHEMA_VERSION,
+                "correlation_id": correlation_id,
+                "command": command_name,
+                "meta": {
+                    "started_at_unix_ms": started_at_unix_ms,
+                    "duration_ms": duration_ms
+                },
+                "error": err.to_envelope(Some(msg)),
+            })
+        };
+        println!("{}", serde_json::to_string(&envelope).unwrap());
+    } else {
+        eprintln!("{:?}", miette::Report::new(err));
+    }
+    std::process::exit(exit_code);
+}
+
 #[tokio::main]
-async fn main() -> miette::Result<()> {
-    // We need a pre-parse to identify --json or --agent for early errors
+async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let started_at_unix_ms = now_unix_ms();
     let is_agent = args.iter().any(|a| a == "--agent")
         || std::env::var("ZINC_CLI_OUTPUT")
-            .map(|v| v.to_lowercase() == "agent")
+            .map(|v| v.eq_ignore_ascii_case("agent"))
             .unwrap_or(false);
     let preparse_log_json =
         args.iter().any(|a| a == "--log-json") || env_bool("ZINC_CLI_LOG_JSON").unwrap_or(false);
     let preparse_correlation_id =
         resolve_correlation_id_preparse(&args).unwrap_or_else(generate_correlation_id);
 
-    let cli_res = Cli::try_parse();
-    let cli = match cli_res {
-        Ok(c) => {
-            let mut c = c;
-            c.explicit_network = args.iter().any(|a| a == "--network" || a == "-n");
-            c.started_at_unix_ms = started_at_unix_ms;
-            c
+    let matches_res = Cli::command().try_get_matches();
+    let (cli, explicit) = match matches_res {
+        Ok(matches) => {
+            let explicit = CliExplicitFlags::from_matches(&matches);
+            match Cli::from_arg_matches(&matches) {
+                Ok(mut c) => {
+                    c.explicit_network = explicit.network;
+                    c.started_at_unix_ms = started_at_unix_ms;
+                    (c, explicit)
+                }
+                Err(err) => {
+                    if is_agent {
+                        emit_clap_agent_error(
+                            &err,
+                            &args,
+                            preparse_log_json,
+                            &preparse_correlation_id,
+                            started_at_unix_ms,
+                        );
+                    } else {
+                        err.exit();
+                    }
+                }
+            }
         }
         Err(err) => {
             if is_agent {
-                let command = {
-                    let inferred = infer_command_name_from_args(&args);
-                    if inferred == "unknown" {
-                        "help".to_string()
-                    } else {
-                        inferred
-                    }
-                };
-
-                let is_help = err.kind() == clap::error::ErrorKind::DisplayHelp;
-                let msg = remap_suggestions(err.to_string());
-                let duration_ms = now_unix_ms().saturating_sub(started_at_unix_ms);
-
-                emit_structured_log_line(
+                emit_clap_agent_error(
+                    &err,
+                    &args,
                     preparse_log_json,
                     &preparse_correlation_id,
-                    &command,
-                    if is_help {
-                        "command_finish"
-                    } else {
-                        "command_error"
-                    },
-                    json!({
-                        "ok": is_help,
-                        "duration_ms": duration_ms,
-                        "error_type": if is_help { Value::Null } else { json!("invalid") },
-                        "exit_code": if is_help { Value::Null } else { json!(2) },
-                    }),
+                    started_at_unix_ms,
                 );
-
-                let error_json = json!({
-                    "ok": is_help,
-                    "schema_version": SCHEMA_VERSION,
-                    "correlation_id": preparse_correlation_id,
-                    "command": command,
-                    "meta": {
-                        "started_at_unix_ms": started_at_unix_ms,
-                        "duration_ms": duration_ms
-                    },
-                    "error": if is_help { Value::Null } else {
-                        json!({
-                            "exit_code": 2,
-                            "type": "invalid",
-                            "message": msg
-                        })
-                    },
-                    "help_text": msg,
-                    "command_list": COMMAND_LIST,
-                    "global_flags": GLOBAL_FLAGS,
-                });
-                println!("{}", serde_json::to_string(&error_json).unwrap());
-                std::process::exit(i32::from(!is_help));
             } else {
                 err.exit();
             }
         }
     };
 
-    // Resolve effective CLI options (combining persisted config, env, and flags)
-    let mut cli = match resolve_effective_cli(cli) {
+    let mut cli = match resolve_effective_cli(cli, explicit) {
         Ok(c) => c,
         Err(err) => {
-            // Re-check JSON after resolution if it wasn't pre-detected
-            if is_agent {
-                let command = infer_command_name_from_args(&args);
-                let duration_ms = now_unix_ms().saturating_sub(started_at_unix_ms);
-                emit_structured_log_line(
-                    preparse_log_json,
-                    &preparse_correlation_id,
-                    &command,
-                    "command_error",
-                    json!({
-                        "ok": false,
-                        "duration_ms": duration_ms,
-                        "error_type": "config",
-                        "exit_code": 10,
-                    }),
-                );
-                let error_json = json!({
-                    "ok": false,
-                    "schema_version": "1.0",
-                    "correlation_id": preparse_correlation_id,
-                    "command": command,
-                    "meta": {
-                        "started_at_unix_ms": started_at_unix_ms,
-                        "duration_ms": duration_ms
-                    },
-                    "error": {
-                        "exit_code": 10,
-                        "type": "config",
-                        "message": err.to_string()
-                    }
-                });
-                println!("{}", serde_json::to_string(&error_json).unwrap());
-                std::process::exit(1);
-            }
-            return Err(err.into());
+            exit_with_error(
+                err,
+                None,
+                &args,
+                is_agent,
+                preparse_log_json,
+                &preparse_correlation_id,
+                started_at_unix_ms,
+            );
         }
     };
 
@@ -252,9 +269,14 @@ async fn main() -> miette::Result<()> {
     }
 
     let command_name = infer_command_name_from_args(&args);
+    let correlation_id = cli
+        .correlation_id
+        .clone()
+        .unwrap_or_else(|| preparse_correlation_id.clone());
+
     emit_structured_log_line(
         cli.log_json,
-        cli.correlation_id.as_deref().unwrap_or("unknown"),
+        &correlation_id,
         &command_name,
         "command_start",
         json!({
@@ -265,26 +287,15 @@ async fn main() -> miette::Result<()> {
     let replay = match try_replay_idempotent_result(&cli, &command_name) {
         Ok(value) => value,
         Err(err) => {
-            emit_structured_log_line(
+            exit_with_error(
+                err,
+                Some(&cli),
+                &args,
+                cli.agent,
                 cli.log_json,
-                cli.correlation_id.as_deref().unwrap_or("unknown"),
-                &command_name,
-                "command_error",
-                json!({
-                    "ok": false,
-                    "duration_ms": now_unix_ms().saturating_sub(cli.started_at_unix_ms),
-                    "error_type": err.tag(),
-                    "exit_code": err.exit_code(),
-                    "message": err.to_string()
-                }),
+                &correlation_id,
+                cli.started_at_unix_ms,
             );
-            if cli.agent {
-                let envelope = wrap_envelope(Err(err), &cli);
-                println!("{}", serde_json::to_string(&envelope).unwrap());
-                std::process::exit(1);
-            } else {
-                return Err(err.into());
-            }
         }
     };
 
@@ -297,7 +308,7 @@ async fn main() -> miette::Result<()> {
         );
         emit_structured_log_line(
             cli.log_json,
-            cli.correlation_id.as_deref().unwrap_or("unknown"),
+            &correlation_id,
             &command_name,
             "command_finish",
             json!({
@@ -315,10 +326,10 @@ async fn main() -> miette::Result<()> {
             let presenter = crate::output::HumanPresenter::new(true);
             println!("{}", presenter.render(&output));
         }
-        return Ok(());
+        return;
     }
 
-    match run(cli).await {
+    match Box::pin(run(cli)).await {
         Ok((val, cli_final)) => {
             use crate::output::Presenter;
             let agent_str = crate::output::AgentPresenter::new().render(&val);
@@ -331,7 +342,25 @@ async fn main() -> miette::Result<()> {
             {
                 if let Some(key) = cli_final.idempotency_key.as_deref() {
                     let recorded_at =
-                        record_idempotent_result(&cli_final, &command_name, &val_json)?;
+                        match record_idempotent_result(&cli_final, &command_name, &val_json) {
+                            Ok(ts) => ts,
+                            Err(err) => {
+                                let cid = cli_final
+                                    .correlation_id
+                                    .as_deref()
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                exit_with_error(
+                                    err,
+                                    Some(&cli_final),
+                                    &args,
+                                    cli_final.agent,
+                                    cli_final.log_json,
+                                    &cid,
+                                    cli_final.started_at_unix_ms,
+                                );
+                            }
+                        };
                     val_json = attach_idempotency_metadata(val_json, key, false, recorded_at);
                 }
             }
@@ -346,153 +375,214 @@ async fn main() -> miette::Result<()> {
                     "idempotency_key": cli_final.idempotency_key.as_deref(),
                 }),
             );
+            if is_mcp_command(&cli_final.command) {
+                // MCP server owns stdout exclusively; never emit a trailing CLI envelope.
+                return;
+            }
             if cli_final.agent {
                 let envelope = wrap_envelope(Ok(val_json), &cli_final);
                 println!("{}", serde_json::to_string(&envelope).unwrap());
             } else if !is_non_json_rendered_command(&cli_final.command) {
-                use crate::output::Presenter;
                 let presenter = crate::output::HumanPresenter::new(true);
                 println!("{}", presenter.render(&val));
             }
         }
         Err((err, cli_final)) => {
-            let err_type = err.tag().to_string();
-            let err_exit_code = err.exit_code();
-            let err_message = err.to_string();
-            emit_structured_log_line(
+            let cid = cli_final
+                .correlation_id
+                .as_deref()
+                .unwrap_or("unknown")
+                .to_string();
+            exit_with_error(
+                err,
+                Some(&cli_final),
+                &args,
+                cli_final.agent,
                 cli_final.log_json,
-                cli_final.correlation_id.as_deref().unwrap_or("unknown"),
-                &command_name,
-                "command_error",
-                json!({
-                    "ok": false,
-                    "duration_ms": now_unix_ms().saturating_sub(cli_final.started_at_unix_ms),
-                    "error_type": err_type,
-                    "exit_code": err_exit_code,
-                    "message": err_message
-                }),
+                &cid,
+                cli_final.started_at_unix_ms,
             );
-            if cli_final.agent {
-                let envelope = wrap_envelope(Err(err), &cli_final);
-                println!("{}", serde_json::to_string(&envelope).unwrap());
-                std::process::exit(1);
-            } else {
-                return Err(err.into());
+        }
+    }
+}
+
+fn emit_clap_agent_error(
+    err: &clap::Error,
+    args: &[String],
+    log_json: bool,
+    correlation_id: &str,
+    started_at_unix_ms: u128,
+) -> ! {
+    let command = {
+        let inferred = infer_command_name_from_args(args);
+        if inferred == "unknown" {
+            "help".to_string()
+        } else {
+            inferred
+        }
+    };
+
+    let is_help = err.kind() == clap::error::ErrorKind::DisplayHelp
+        || err.kind() == clap::error::ErrorKind::DisplayVersion;
+    let msg = remap_suggestions(err.to_string());
+    let duration_ms = now_unix_ms().saturating_sub(started_at_unix_ms);
+
+    emit_structured_log_line(
+        log_json,
+        correlation_id,
+        &command,
+        if is_help {
+            "command_finish"
+        } else {
+            "command_error"
+        },
+        json!({
+            "ok": is_help,
+            "duration_ms": duration_ms,
+            "error_type": if is_help { Value::Null } else { json!("invalid") },
+            "exit_code": if is_help { Value::Null } else { json!(2) },
+        }),
+    );
+
+    let error_value = if is_help {
+        Value::Null
+    } else {
+        serde_json::to_value(AppError::Invalid(msg.clone()).to_envelope(Some(msg.clone())))
+            .unwrap_or_else(|_| {
+                json!({
+                    "exit_code": 2,
+                    "type": "invalid",
+                    "code": "invalid_input",
+                    "retryable": false,
+                    "message": msg
+                })
+            })
+    };
+
+    let error_json = json!({
+        "ok": is_help,
+        "schema_version": SCHEMA_VERSION,
+        "correlation_id": correlation_id,
+        "command": command,
+        "meta": {
+            "started_at_unix_ms": started_at_unix_ms,
+            "duration_ms": duration_ms
+        },
+        "error": error_value,
+        "help_text": msg,
+        "command_list": COMMAND_LIST,
+        "global_flags": GLOBAL_FLAGS,
+    });
+    println!("{}", serde_json::to_string(&error_json).unwrap());
+    std::process::exit(if is_help { 0 } else { 2 });
+}
+
+/// Resolve effective CLI options following strict precedence:
+///   explicit CLI flag > ZINC_CLI_* env var > profile > global config > default
+///
+/// Profile-scoped settings (`network`, `scheme`, `payment_address_type`, `esplora_url`, `ord_url`)
+/// are intentionally NOT copied from global persisted config here so `ConfigResolver` can let the
+/// profile take precedence over global config.
+fn resolve_effective_cli(mut cli: Cli, explicit: CliExplicitFlags) -> Result<Cli, AppError> {
+    let persisted = load_persisted_config()?;
+
+    // 1. Agent mode: CLI > env > default(false)
+    if !explicit.agent {
+        if let Some(val) = env_non_empty("ZINC_CLI_OUTPUT") {
+            if val.eq_ignore_ascii_case("agent") {
+                cli.agent = true;
             }
         }
     }
-
-    Ok(())
-}
-
-fn resolve_effective_cli(mut cli: Cli) -> Result<Cli, AppError> {
-    let persisted = load_persisted_config()?;
-
-    // Global flags override persisted config
     if cli.agent {
         cli.ascii = true;
-    } else if let Ok(val) = std::env::var("ZINC_CLI_OUTPUT") {
-        if val.to_lowercase() == "agent" {
-            cli.agent = true;
-            cli.ascii = true;
+    }
+
+    // 2. ASCII mode: CLI > env > persisted > auto-detect
+    if !explicit.ascii && !cli.agent {
+        if let Some(val) = env_bool("ZINC_CLI_ASCII") {
+            cli.ascii = val;
+        } else if let Some(val) = persisted.ascii {
+            cli.ascii = val;
         }
     }
 
-    if !cli.ascii {
-        cli.ascii = persisted.ascii.unwrap_or(false);
-    }
-
-    if cli.data_dir.is_none() {
-        cli.data_dir = persisted.data_dir.as_ref().map(PathBuf::from);
-    }
+    // 3. Profile selection / data_dir / password_env: CLI > env > persisted > default
     if cli.profile.is_none() {
-        cli.profile = Some(persisted.profile.unwrap_or_else(|| "default".to_string()));
+        cli.profile = env_non_empty("ZINC_CLI_PROFILE")
+            .or(persisted.profile)
+            .or_else(|| Some("default".to_string()));
+    }
+    if cli.data_dir.is_none() {
+        cli.data_dir = env_non_empty("ZINC_CLI_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| persisted.data_dir.as_ref().map(PathBuf::from));
     }
     if cli.password_env.is_none() {
-        cli.password_env = Some(
-            persisted
-                .password_env
-                .clone()
-                .unwrap_or_else(|| "ZINC_WALLET_PASSWORD".to_string()),
-        );
+        cli.password_env = env_non_empty("ZINC_CLI_PASSWORD_ENV")
+            .or(persisted.password_env)
+            .or_else(|| Some("ZINC_WALLET_PASSWORD".to_string()));
     }
-    if cli.network.is_none() {
-        // If we have an explicit profile, we should probably let the profile decide
-        // its own network unless the user explicitly passed --network.
-        // However, for consistency with the rest of the app's "sticky" behavior,
-        // we'll keep loading it but ensure it doesn't stomp on profile-specific logic.
-        cli.network = persisted.network.clone();
+    if cli.vault_key_env.is_none() {
+        cli.vault_key_env = env_non_empty("ZINC_CLI_VAULT_KEY_ENV");
     }
-    if cli.scheme.is_none() {
-        cli.scheme = persisted.scheme.clone();
-    }
-    if cli.payment_address_type.is_none() {
-        cli.payment_address_type = persisted.payment_address_type.clone();
-    }
-    if cli.esplora_url.is_none() {
-        cli.esplora_url = persisted.esplora_url.clone();
-    }
-    if cli.ord_url.is_none() {
-        cli.ord_url = persisted.ord_url.clone();
+    if cli.vault_key_file.is_none() {
+        cli.vault_key_file = env_non_empty("ZINC_CLI_VAULT_KEY_FILE").map(PathBuf::from);
     }
 
-    if let Some(val) = env_non_empty("ZINC_CLI_PROFILE") {
-        cli.profile = Some(val);
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_DATA_DIR") {
-        cli.data_dir = Some(PathBuf::from(val));
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_PASSWORD_ENV") {
-        cli.password_env = Some(val);
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_NETWORK") {
-        cli.network = Some(val);
+    // 4. Profile-scoped overrides: ONLY CLI > env here (profile > global config > default handled by ConfigResolver).
+    if cli.network.is_none() {
+        if let Some(val) = env_non_empty("ZINC_CLI_NETWORK") {
+            cli.network = Some(val);
+            cli.explicit_network = true;
+        }
+    } else {
         cli.explicit_network = true;
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_SCHEME") {
-        cli.scheme = Some(val);
+    if cli.scheme.is_none() {
+        cli.scheme = env_non_empty("ZINC_CLI_SCHEME");
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_PAYMENT_ADDRESS_TYPE") {
-        cli.payment_address_type = Some(val);
-    } else if let Some(val) = env_non_empty("ZINC_PAYMENT_ADDRESS_TYPE") {
-        cli.payment_address_type = Some(val);
+    if cli.payment_address_type.is_none() {
+        cli.payment_address_type = env_non_empty("ZINC_CLI_PAYMENT_ADDRESS_TYPE")
+            .or_else(|| env_non_empty("ZINC_PAYMENT_ADDRESS_TYPE"));
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_ESPLORA_URL") {
-        cli.esplora_url = Some(val);
+    if cli.esplora_url.is_none() {
+        cli.esplora_url = env_non_empty("ZINC_CLI_ESPLORA_URL");
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_ORD_URL") {
-        cli.ord_url = Some(val);
+    if cli.ord_url.is_none() {
+        cli.ord_url = env_non_empty("ZINC_CLI_ORD_URL");
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_PULSE_URL") {
-        cli.pulse_url = Some(val);
+
+    // 5. Observability / network / policy flags: CLI > env > default
+    if cli.correlation_id.is_none() {
+        cli.correlation_id = env_non_empty("ZINC_CLI_CORRELATION_ID");
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_PULSE_API_TOKEN") {
-        cli.pulse_api_token = Some(val);
+    if !explicit.log_json {
+        if let Some(val) = env_bool("ZINC_CLI_LOG_JSON") {
+            cli.log_json = val;
+        }
     }
-    if let Some(val) = env_bool("ZINC_CLI_ASCII") {
-        cli.ascii = val;
+    if cli.idempotency_key.is_none() {
+        cli.idempotency_key = env_non_empty("ZINC_CLI_IDEMPOTENCY_KEY");
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_CORRELATION_ID") {
-        cli.correlation_id = Some(val);
+    if !explicit.network_timeout_secs {
+        if let Some(val) = env_non_empty("ZINC_CLI_NETWORK_TIMEOUT_SECS") {
+            cli.network_timeout_secs = val.parse::<u64>().map_err(|_| {
+                AppError::Invalid("ZINC_CLI_NETWORK_TIMEOUT_SECS must be a valid u64".to_string())
+            })?;
+        }
     }
-    if let Some(val) = env_bool("ZINC_CLI_LOG_JSON") {
-        cli.log_json = val;
+    if !explicit.network_retries {
+        if let Some(val) = env_non_empty("ZINC_CLI_NETWORK_RETRIES") {
+            cli.network_retries = val.parse::<u32>().map_err(|_| {
+                AppError::Invalid("ZINC_CLI_NETWORK_RETRIES must be a valid u32".to_string())
+            })?;
+        }
     }
-    if let Some(val) = env_non_empty("ZINC_CLI_IDEMPOTENCY_KEY") {
-        cli.idempotency_key = Some(val);
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_NETWORK_TIMEOUT_SECS") {
-        cli.network_timeout_secs = val.parse::<u64>().map_err(|_| {
-            AppError::Invalid("ZINC_CLI_NETWORK_TIMEOUT_SECS must be a valid u64".to_string())
-        })?;
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_NETWORK_RETRIES") {
-        cli.network_retries = val.parse::<u32>().map_err(|_| {
-            AppError::Invalid("ZINC_CLI_NETWORK_RETRIES must be a valid u32".to_string())
-        })?;
-    }
-    if let Some(val) = env_non_empty("ZINC_CLI_POLICY_MODE") {
-        cli.policy_mode = parse_policy_mode_value(&val, "ZINC_CLI_POLICY_MODE")?;
+    if !explicit.policy_mode {
+        if let Some(val) = env_non_empty("ZINC_CLI_POLICY_MODE") {
+            cli.policy_mode = Some(parse_policy_mode_value(&val, "ZINC_CLI_POLICY_MODE")?);
+        }
     }
 
     if cli.network_timeout_secs == 0 {
@@ -501,7 +591,6 @@ fn resolve_effective_cli(mut cli: Cli) -> Result<Cli, AppError> {
         ));
     }
 
-    // Auto-detect if not forced
     if !cli.ascii && !supports_unicode::on(Stream::Stdout) {
         cli.ascii = true;
     }
@@ -531,7 +620,6 @@ fn wrap_envelope(outcome: Result<Value, AppError>, cli: &Cli) -> Value {
                 }
             });
 
-            // Merge payload if it's an object
             if let Some(obj) = val.as_object_mut() {
                 let taken = std::mem::take(obj);
                 if let Some(envelope_obj) = envelope.as_object_mut() {
@@ -559,11 +647,7 @@ fn wrap_envelope(outcome: Result<Value, AppError>, cli: &Cli) -> Value {
                     "started_at_unix_ms": cli.started_at_unix_ms,
                     "duration_ms": duration_ms
                 },
-                "error": {
-                    "exit_code": err.exit_code(),
-                    "type": err.tag(),
-                    "message": msg
-                }
+                "error": err.to_envelope(Some(msg)),
             })
         }
     }
@@ -613,6 +697,8 @@ fn flag_requires_value(flag: &str) -> bool {
             | "--ord-url"
             | "-o"
             | "--password-env"
+            | "--vault-key-env"
+            | "--vault-key-file"
             | "--correlation-id"
             | "--idempotency-key"
             | "--network-timeout-secs"
@@ -709,19 +795,17 @@ fn parse_policy_mode_value(value: &str, context: &str) -> Result<PolicyMode, App
 
 fn is_mutating_command(command: &Command) -> bool {
     match command {
-        Command::Setup(_) => true,
-        Command::Config(args) => {
-            matches!(
-                &args.action,
-                crate::cli::ConfigAction::Set { .. } | crate::cli::ConfigAction::Unset { .. }
-            )
-        }
-        Command::Wallet(args) => {
-            matches!(
-                &args.action,
-                crate::cli::WalletAction::Init { .. } | crate::cli::WalletAction::Import { .. }
-            )
-        }
+        Command::Setup(_) | Command::Scenario(_) => true,
+        Command::Config(args) => matches!(
+            &args.action,
+            crate::cli::ConfigAction::Set { .. } | crate::cli::ConfigAction::Unset { .. }
+        ),
+        Command::Wallet(args) => matches!(
+            &args.action,
+            crate::cli::WalletAction::Init { .. }
+                | crate::cli::WalletAction::Import { .. }
+                | crate::cli::WalletAction::Migrate
+        ),
         Command::Address(args) => matches!(
             &args.kind,
             crate::cli::AddressKind::Taproot { new: true, .. }
@@ -729,30 +813,13 @@ fn is_mutating_command(command: &Command) -> bool {
         ),
         Command::Psbt(args) => matches!(
             &args.action,
-            crate::cli::PsbtAction::Create { .. }
-                | crate::cli::PsbtAction::Sign { .. }
-                | crate::cli::PsbtAction::Broadcast { .. }
+            crate::cli::PsbtAction::Create { dry_run: false, .. }
+                | crate::cli::PsbtAction::Sign { dry_run: false, .. }
+                | crate::cli::PsbtAction::Broadcast { dry_run: false, .. }
         ),
-        Command::Offer(args) => matches!(
+        Command::Rune(args) => matches!(
             &args.action,
-            crate::cli::OfferAction::Create { .. }
-                | crate::cli::OfferAction::Publish { .. }
-                | crate::cli::OfferAction::SubmitOrd { .. }
-                | crate::cli::OfferAction::Accept { dry_run: false, .. }
-        ),
-        Command::Listing(args) => matches!(
-            &args.action,
-            crate::cli::ListingAction::Sell { .. }
-                | crate::cli::ListingAction::Create { .. }
-                | crate::cli::ListingAction::Activate { dry_run: false, .. }
-                | crate::cli::ListingAction::Publish { .. }
-                | crate::cli::ListingAction::Buy { .. }
-                | crate::cli::ListingAction::CoordinatorSign { .. }
-                | crate::cli::ListingAction::Finalize {
-                    broadcast: true,
-                    ..
-                }
-                | crate::cli::ListingAction::Purchase { .. }
+            crate::cli::RuneAction::Send { dry_run: false, .. }
         ),
         Command::Account(args) => {
             matches!(&args.action, crate::cli::AccountAction::Use { .. })
@@ -761,29 +828,72 @@ fn is_mutating_command(command: &Command) -> bool {
             &args.action,
             crate::cli::SnapshotAction::Save { .. } | crate::cli::SnapshotAction::Restore { .. }
         ),
-        Command::Scenario(_) => true,
         _ => false,
     }
 }
 
+/// Stable, cross-version SHA-256 request fingerprint (replaces non-portable DefaultHasher).
 fn command_fingerprint(cli: &Cli) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", cli.command).hash(&mut hasher);
-    cli.profile.hash(&mut hasher);
-    cli.data_dir
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let payload = format!(
+        "v1|cmd={:?}|profile={:?}|data_dir={:?}",
+        cli.command,
+        cli.profile,
+        cli.data_dir.as_ref().map(|p| p.display().to_string()),
+    );
+    sha256_hex(payload.as_bytes())
 }
 
-fn idempotency_store_path(cli: &Cli) -> PathBuf {
-    crate::wallet_service::data_dir(&service_config(cli))
-        .join("idempotency")
-        .join(format!(
-            "{}.json",
-            cli.profile.as_deref().unwrap_or("default")
-        ))
+/// Never persist raw secrets (mnemonics, word lists, or raw signed PSBTs) to the
+/// on-disk idempotency cache.
+fn redact_idempotency_secrets(command_name: &str, value: &Value) -> Value {
+    let mut cloned = value.clone();
+    redact_value_recursive(&mut cloned, command_name == "psbt sign");
+    cloned
+}
+
+fn redact_value_recursive(value: &mut Value, redact_signed_psbt: bool) {
+    match value {
+        Value::Object(map) => {
+            if let Some(phrase) = map.get_mut("phrase") {
+                if phrase
+                    .as_str()
+                    .is_some_and(|s| !s.starts_with("<hidden") && !s.is_empty())
+                {
+                    *phrase = Value::String("<redacted from idempotency cache>".to_string());
+                }
+            }
+            if let Some(wp) = map.get_mut("wallet_phrase") {
+                if wp
+                    .as_str()
+                    .is_some_and(|s| !s.starts_with("<hidden") && !s.is_empty())
+                {
+                    *wp = Value::String("<redacted from idempotency cache>".to_string());
+                }
+            }
+            map.remove("words");
+            map.remove("mnemonic");
+            if redact_signed_psbt {
+                if let Some(psbt) = map.get_mut("psbt") {
+                    if psbt.as_str().is_some_and(|s| !s.is_empty()) {
+                        *psbt = Value::String("<redacted from idempotency cache>".to_string());
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                redact_value_recursive(child, redact_signed_psbt);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value_recursive(item, redact_signed_psbt);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn idempotency_store_path(cli: &Cli) -> Result<PathBuf, AppError> {
+    crate::paths::idempotency_path(&service_config(cli))
 }
 
 fn load_idempotency_store(path: &Path) -> Result<IdempotencyStore, AppError> {
@@ -814,20 +924,19 @@ fn try_replay_idempotent_result(
     cli: &Cli,
     command_name: &str,
 ) -> Result<Option<IdempotencyReplay>, AppError> {
-    let key = match cli
+    let Some(key) = cli
         .idempotency_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(k) => k,
-        None => return Ok(None),
+    else {
+        return Ok(None);
     };
     if !is_mutating_command(&cli.command) {
         return Ok(None);
     }
 
-    let path = idempotency_store_path(cli);
+    let path = idempotency_store_path(cli)?;
     let store = load_idempotency_store(&path)?;
     let Some(entry) = store.entries.get(key) else {
         return Ok(None);
@@ -860,7 +969,7 @@ fn record_idempotent_result(
         Some(k) => k.to_string(),
         None => return Ok(now_unix_ms()),
     };
-    let path = idempotency_store_path(cli);
+    let path = idempotency_store_path(cli)?;
     let mut store = load_idempotency_store(&path)?;
     let fingerprint = command_fingerprint(cli);
 
@@ -875,12 +984,13 @@ fn record_idempotent_result(
     }
 
     let recorded_at_unix_ms = now_unix_ms();
+    let redacted = redact_idempotency_secrets(command_name, value);
     store.entries.insert(
         key,
         IdempotencyEntry {
             command: command_name.to_string(),
             fingerprint,
-            value: value.clone(),
+            value: redacted,
             recorded_at_unix_ms,
         },
     );
@@ -915,7 +1025,7 @@ fn attach_idempotency_metadata(
 }
 
 pub(crate) async fn run(cli: Cli) -> Result<(crate::output::CommandOutput, Cli), (AppError, Cli)> {
-    let outcome = dispatch(&cli).await;
+    let outcome = Box::pin(dispatch(&cli)).await;
     match outcome {
         Ok(v) => Ok((v, cli)),
         Err(e) => Err((e, cli)),
@@ -937,58 +1047,95 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<crate::output::CommandOutput, 
         Command::Sync(args) => crate::commands::sync::run(cli, args).await,
         Command::Address(args) => crate::commands::address::run(cli, args).await,
         Command::Balance => crate::commands::balance::run(cli).await,
+        Command::Utxo(args) => crate::commands::utxo::run(cli, args).await,
+        Command::Rune(args) => Box::pin(crate::commands::rune::run(cli, args)).await,
+        Command::Message(args) => crate::commands::message::run(cli, args).await,
+        Command::Policy(args) => crate::commands::policy::run(cli, args).await,
+        Command::Schema(args) => crate::commands::schema::run(cli, args).await,
+        #[cfg(feature = "mcp")]
+        Command::Mcp(args) => Box::pin(crate::mcp::run(cli, args)).await,
         Command::Tx(args) => crate::commands::tx::run(cli, args).await,
-        Command::Psbt(args) => crate::commands::psbt::run(cli, args).await,
+        Command::Psbt(args) => Box::pin(crate::commands::psbt::run(cli, args)).await,
+        #[cfg(feature = "linked-agents")]
         Command::Intent(args) => crate::commands::intent::run(cli, args).await,
+        #[cfg(feature = "linked-agents")]
         Command::Pair(args) => crate::commands::intent::run_pair(cli, args).await,
-        Command::Offer(args) => crate::commands::offer::run(cli, args).await,
-        Command::Listing(args) => crate::commands::listing::run(cli, args).await,
         Command::Account(args) => crate::commands::account::run(cli, args).await,
         Command::Wait(args) => crate::commands::wait::run(cli, args).await,
         Command::Snapshot(args) => crate::commands::snapshot::run(cli, args).await,
         Command::Lock(args) => crate::commands::lock::run(cli, args).await,
         Command::Scenario(args) => crate::commands::scenario::run(cli, args).await,
         Command::Inscription(args) => crate::commands::inscription::run(cli, args).await,
-        Command::Insight(args) => crate::commands::insight::run(cli, args).await,
-        Command::Pulse(args) => crate::commands::pulse::run(cli, args).await,
         Command::Version => crate::commands::version::run(cli).await,
         Command::Doctor => crate::commands::doctor::run(cli).await,
-        #[cfg(feature = "ui")]
-        Command::Dashboard => crate::dashboard::run(cli)
-            .await
-            .map(crate::output::CommandOutput::Generic),
+    }
+}
+
+fn is_mcp_command(command: &Command) -> bool {
+    #[cfg(feature = "mcp")]
+    {
+        matches!(command, Command::Mcp(_))
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = command;
+        false
     }
 }
 
 fn is_non_json_rendered_command(command: &Command) -> bool {
-    match command {
-        Command::Version => true,
-        #[cfg(feature = "ui")]
-        Command::Dashboard => true,
-        _ => false,
-    }
+    matches!(command, Command::Version) || is_mcp_command(command)
 }
 
-#[cfg(test)]
-mod tests {
-    // legacy tests removed since ViewMode is gone
-}
-
+/// Exclusive profile advisory lock is held ONLY for mutating profile operations.
+/// Read-only commands (`Balance`, `Tx`, `Inscription`, `Psbt::Analyze`, `Wallet::Info`,
+/// `Wallet::RevealMnemonic`, `Doctor`, `Version`) and long-polling `Wait` never hold
+/// an exclusive lock for the duration of the command.
 pub(crate) fn needs_lock(command: &Command) -> bool {
-    !matches!(
-        command,
-        Command::Setup { .. }
-            | Command::Config { .. }
-            | Command::Doctor
-            | Command::Version
-            | Command::Lock { .. }
-            | Command::Psbt { .. }
-            | Command::Intent(..)
-            | Command::Pair(..)
-            | Command::Offer { .. }
-            | Command::Listing { .. }
-            | Command::Insight { .. }
-    )
+    match command {
+        Command::Wallet(args) => matches!(
+            &args.action,
+            crate::cli::WalletAction::Init { .. }
+                | crate::cli::WalletAction::Import { .. }
+                | crate::cli::WalletAction::Migrate
+        ),
+        Command::Sync(_) => true,
+        Command::Address(args) => matches!(
+            &args.kind,
+            crate::cli::AddressKind::Taproot { new: true, .. }
+                | crate::cli::AddressKind::Payment { new: true, .. }
+        ),
+        Command::Psbt(args) => matches!(
+            &args.action,
+            crate::cli::PsbtAction::Create { .. }
+                | crate::cli::PsbtAction::Sign { .. }
+                | crate::cli::PsbtAction::Broadcast { .. }
+        ),
+        Command::Rune(args) => matches!(&args.action, crate::cli::RuneAction::Send { .. }),
+        Command::Account(args) => matches!(&args.action, crate::cli::AccountAction::Use { .. }),
+        Command::Snapshot(args) => matches!(
+            &args.action,
+            crate::cli::SnapshotAction::Save { .. } | crate::cli::SnapshotAction::Restore { .. }
+        ),
+        Command::Scenario(_) => true,
+        Command::Setup(_)
+        | Command::Config(_)
+        | Command::Balance
+        | Command::Utxo(_)
+        | Command::Message(_)
+        | Command::Policy(_)
+        | Command::Schema(_)
+        | Command::Tx(_)
+        | Command::Inscription(_)
+        | Command::Wait(_)
+        | Command::Lock(_)
+        | Command::Doctor
+        | Command::Version => false,
+        #[cfg(feature = "mcp")]
+        Command::Mcp(_) => false,
+        #[cfg(feature = "linked-agents")]
+        Command::Intent(_) | Command::Pair(_) => false,
+    }
 }
 
 pub(crate) fn service_config(cli: &Cli) -> ServiceConfig<'_> {
@@ -1001,6 +1148,8 @@ pub(crate) fn service_config(cli: &Cli) -> ServiceConfig<'_> {
             .unwrap_or("ZINC_WALLET_PASSWORD"),
         password_stdin: cli.password_stdin,
         password_override: cli.password.as_deref(),
+        vault_key_env: cli.vault_key_env.as_deref(),
+        vault_key_file: cli.vault_key_file.as_deref(),
         agent: cli.agent,
         network_override: cli.network.as_deref(),
         explicit_network: cli.explicit_network,
@@ -1008,8 +1157,6 @@ pub(crate) fn service_config(cli: &Cli) -> ServiceConfig<'_> {
         payment_address_type_override: cli.payment_address_type.as_deref(),
         esplora_url_override: cli.esplora_url.as_deref(),
         ord_url_override: cli.ord_url.as_deref(),
-        pulse_url_override: cli.pulse_url.as_deref(),
-        pulse_api_token_override: cli.pulse_api_token.as_deref(),
         ascii_mode: cli.ascii,
     }
 }
@@ -1083,10 +1230,8 @@ fn remap_suggestions(mut msg: String) -> String {
     msg = msg.replace("tip: a similar value exists: ", "did you mean ");
     msg = msg.replace("tip: some similar values exist: ", "did you mean ");
 
-    // Strip all single quotes from Clap v4 formatted error messages
     msg = msg.replace('\'', "");
 
-    // Handle comma-separated multi-suggestions: "did you mean X, Y" → "did you mean X\ndid you mean Y"
     let mut result = String::new();
     for line in msg.lines() {
         let trimmed = line.trim();
@@ -1105,10 +1250,158 @@ fn remap_suggestions(mut msg: String) -> String {
         result.push('\n');
     }
 
-    // Remove trailing newline added by loop
     if result.ends_with('\n') && !msg.ends_with('\n') {
         result.pop();
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn needs_lock_only_for_mutating_commands() {
+        let parse = |args: &[&str]| {
+            let mut full = vec!["zinc-cli"];
+            full.extend_from_slice(args);
+            Cli::try_parse_from(full).expect("parse").command
+        };
+
+        // Read-only + Wait must NOT lock
+        assert!(!needs_lock(&parse(&["balance"])));
+        assert!(!needs_lock(&parse(&["utxo", "list"])));
+        assert!(!needs_lock(&parse(&["rune", "list"])));
+        assert!(!needs_lock(&parse(&[
+            "message",
+            "sign",
+            "--address",
+            "tb1p",
+            "--message",
+            "hi"
+        ])));
+        assert!(!needs_lock(&parse(&[
+            "message",
+            "verify",
+            "--address",
+            "tb1p",
+            "--message",
+            "hi",
+            "--signature",
+            "sig"
+        ])));
+        assert!(!needs_lock(&parse(&["policy", "show"])));
+        assert!(!needs_lock(&parse(&["schema"])));
+        assert!(!needs_lock(&parse(&["tx", "list"])));
+        assert!(!needs_lock(&parse(&["inscription", "list"])));
+        assert!(!needs_lock(&parse(&["psbt", "analyze", "--psbt", "abc"])));
+        assert!(!needs_lock(&parse(&["wallet", "info"])));
+        assert!(!needs_lock(&parse(&["wallet", "reveal-mnemonic"])));
+        assert!(!needs_lock(&parse(&["address", "taproot"])));
+        assert!(!needs_lock(&parse(&["doctor"])));
+        assert!(!needs_lock(&parse(&["version"])));
+        assert!(!needs_lock(&parse(&[
+            "wait",
+            "tx-confirmed",
+            "--txid",
+            "abc"
+        ])));
+        assert!(!needs_lock(&parse(&[
+            "wait",
+            "balance",
+            "--confirmed-at-least",
+            "1000"
+        ])));
+
+        // Mutating commands MUST lock
+        assert!(needs_lock(&parse(&["wallet", "init"])));
+        assert!(needs_lock(&parse(&["wallet", "migrate"])));
+        assert!(needs_lock(&parse(&["sync", "chain"])));
+        assert!(needs_lock(&parse(&["address", "taproot", "--new"])));
+        assert!(needs_lock(&parse(&[
+            "psbt",
+            "create",
+            "--to",
+            "bc1q",
+            "--amount-sats",
+            "1000",
+            "--fee-rate",
+            "1.5"
+        ])));
+        assert!(needs_lock(&parse(&["psbt", "sign", "--psbt", "abc"])));
+        assert!(needs_lock(&parse(&["psbt", "broadcast", "--psbt", "abc"])));
+        assert!(needs_lock(&parse(&[
+            "rune",
+            "send",
+            "--rune",
+            "840000:1",
+            "--to",
+            "bc1q",
+            "--amount",
+            "100",
+            "--fee-rate",
+            "2.0"
+        ])));
+        assert!(needs_lock(&parse(&["account", "use", "--index", "1"])));
+    }
+
+    #[test]
+    fn redact_idempotency_secrets_strips_mnemonics_and_signed_psbts() {
+        let init_val = json!({
+            "profile": "default",
+            "phrase": "abandon abandon abandon about",
+            "words": 12
+        });
+        let redacted_init = redact_idempotency_secrets("wallet init", &init_val);
+        assert_eq!(redacted_init["phrase"], "<redacted from idempotency cache>");
+        assert!(redacted_init.get("words").is_none());
+
+        let sign_val = json!({
+            "psbt": "cHNidP8signed",
+            "psbt_sha256": "deadbeef",
+            "safe_to_send": true
+        });
+        let redacted_sign = redact_idempotency_secrets("psbt sign", &sign_val);
+        assert_eq!(redacted_sign["psbt"], "<redacted from idempotency cache>");
+        assert_eq!(redacted_sign["psbt_sha256"], "deadbeef");
+    }
+
+    #[test]
+    fn explicit_cli_flags_beat_env_vars() {
+        let env_net = "ZINC_CLI_NETWORK";
+        let env_pol = "ZINC_CLI_POLICY_MODE";
+        std::env::set_var(env_net, "regtest");
+        std::env::set_var(env_pol, "warn");
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "zinc-cli",
+                "--network",
+                "signet",
+                "--policy-mode",
+                "strict",
+                "balance",
+            ])
+            .expect("matches");
+        let explicit = CliExplicitFlags::from_matches(&matches);
+        let cli = Cli::from_arg_matches(&matches).expect("cli");
+        let resolved = resolve_effective_cli(cli, explicit).expect("resolve");
+
+        assert_eq!(resolved.network.as_deref(), Some("signet"));
+        assert_eq!(resolved.effective_policy_mode(), PolicyMode::Strict);
+
+        std::env::remove_var(env_net);
+        std::env::remove_var(env_pol);
+    }
+
+    #[test]
+    fn command_fingerprint_uses_sha256_hex() {
+        let cli = Cli::try_parse_from(["zinc-cli", "balance"]).expect("parse");
+        let fp = command_fingerprint(&cli);
+        assert_eq!(fp.len(), 64);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(fp, command_fingerprint(&cli));
+    }
 }

@@ -18,14 +18,13 @@ pub async fn run(cli: &Cli, args: &AccountArgs) -> Result<CommandOutput, AppErro
             let old_index = profile.account_index;
             profile.account_index = *index;
             profile.updated_at_unix = now_unix();
-            profile.accounts.entry(*index).or_insert(AccountState {
-                persistence_json: None,
-                inscriptions_json: None,
-            });
+            profile
+                .accounts
+                .entry(*index)
+                .or_insert_with(AccountState::default);
             write_profile(&path, &profile)?;
 
             let session = load_wallet_session(cli)?;
-            // Display the first receive address for the active account.
             let taproot_addr = session.wallet.peek_taproot_address(0).to_string();
             let payment_addr = session
                 .wallet

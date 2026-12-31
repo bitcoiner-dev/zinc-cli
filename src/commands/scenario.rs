@@ -1,6 +1,7 @@
 use crate::cli::{Cli, ScenarioAction, ScenarioArgs};
 use crate::error::AppError;
 use crate::output::CommandOutput;
+use crate::paths::ord_cache_key_path;
 use crate::utils::run_bitcoin_cli;
 use crate::wallet_service::NetworkArg;
 use crate::{confirm, load_wallet_session, persist_wallet_session, snapshot_dir};
@@ -107,6 +108,11 @@ pub async fn run(cli: &Cli, args: &ScenarioArgs) -> Result<CommandOutput, AppErr
                     ))
                 })?;
                 removed.push(session.profile_path.display().to_string());
+
+                let ord_key_path = ord_cache_key_path(&session.profile_path);
+                if ord_key_path.exists() {
+                    let _ = fs::remove_file(&ord_key_path);
+                }
             }
             if *remove_snapshots || (!remove_profile && !remove_snapshots) {
                 let snap_dir = snapshot_dir(cli)?;

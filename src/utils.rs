@@ -1,5 +1,6 @@
 use crate::config::{NetworkArg, PaymentAddressTypeArg, Profile, SchemeArg};
 use crate::error::AppError;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,21 @@ pub fn env_bool(name: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+pub fn abbreviate(value: &str, prefix: usize, suffix: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= prefix + suffix + 3 {
+        return value.to_string();
+    }
+    let start: String = chars[..prefix].iter().collect();
+    let end: String = chars[chars.len() - suffix..].iter().collect();
+    format!("{start}...{end}")
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
 }
 
 pub fn parse_network(s: &str) -> Result<NetworkArg, AppError> {
@@ -158,6 +174,7 @@ pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
 
     prev[b_len]
 }
+
 pub fn resolve_psbt_source(
     psbt: Option<&str>,
     psbt_file: Option<&Path>,
@@ -223,9 +240,8 @@ pub fn validate_file_name(name: &str) -> Result<(), AppError> {
 }
 
 pub fn parse_indices(s: Option<&str>) -> Result<Vec<usize>, AppError> {
-    let s = match s {
-        Some(s) => s,
-        None => return Ok(Vec::new()),
+    let Some(s) = s else {
+        return Ok(Vec::new());
     };
     let mut indices = Vec::new();
     for part in s.split(',') {
@@ -261,10 +277,25 @@ pub fn parse_indices(s: Option<&str>) -> Result<Vec<usize>, AppError> {
 mod tests {
     use super::*;
 
-    // Unique env var name per test keeps the process-global environment from
-    // leaking across the test binary's parallel threads.
     fn unique_env_key(suffix: &str) -> String {
         format!("ZINC_CLI_TEST_{}_{}", std::process::id(), suffix)
+    }
+
+    #[test]
+    fn abbreviate_shortens_long_strings_only() {
+        assert_eq!(abbreviate("short", 4, 4), "short");
+        assert_eq!(
+            abbreviate("0123456789abcdef0123456789", 6, 4),
+            "012345...6789"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_is_deterministic() {
+        assert_eq!(
+            sha256_hex(b"hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
     }
 
     #[test]
@@ -357,9 +388,7 @@ mod tests {
     fn best_match_returns_close_candidate_within_threshold() {
         let candidates = ["network", "scheme", "payment"];
         assert_eq!(best_match("netwrk", &candidates), Some("network"));
-        // Too far from any candidate -> None.
         assert_eq!(best_match("zzzzzzzz", &candidates), None);
-        // Exact match has distance 0.
         assert_eq!(best_match("scheme", &candidates), Some("scheme"));
     }
 
@@ -415,7 +444,6 @@ mod tests {
         assert_eq!(parse_indices(Some("1, 2 ,3")).unwrap(), vec![1, 2, 3]);
         assert_eq!(parse_indices(Some("0-3")).unwrap(), vec![0, 1, 2, 3]);
         assert_eq!(parse_indices(Some("5,7-8")).unwrap(), vec![5, 7, 8]);
-        // Empty segments between commas are skipped.
         assert_eq!(parse_indices(Some("1,,2")).unwrap(), vec![1, 2]);
     }
 
@@ -475,8 +503,8 @@ mod tests {
     #[test]
     fn resolve_psbt_source_missing_file_maps_to_io_error() {
         let missing = Path::new("/nonexistent/zinc-cli-test/does-not-exist.psbt");
-        let err = resolve_psbt_source(None, Some(missing), false)
-            .expect_err("missing file should error");
+        let err =
+            resolve_psbt_source(None, Some(missing), false).expect_err("missing file should error");
         assert!(matches!(err, AppError::Io(_)));
     }
 
@@ -498,18 +526,19 @@ mod tests {
     #[test]
     fn run_bitcoin_cli_missing_binary_is_internal_error() {
         let profile = Profile {
-            version: 1,
-            scan_policy_version: 0,
+            version: 3,
+            scan_policy_version: 1,
             network: NetworkArg::Regtest,
             scheme: SchemeArg::Dual,
             payment_address_type: PaymentAddressTypeArg::Native,
             account_index: 0,
             esplora_url: String::new(),
             ord_url: String::new(),
-            pulse_url: String::new(),
             bitcoin_cli: "/nonexistent/zinc-bitcoin-cli-binary".to_string(),
             bitcoin_cli_args: vec![],
             encrypted_mnemonic: None,
+            vault_key: None,
+            has_passphrase: false,
             mode: crate::config::ProfileModeArg::Seed,
             taproot_xpub: None,
             payment_xpub: None,
@@ -518,7 +547,6 @@ mod tests {
             address_scan_depth: crate::config::default_scan_depth(),
             accounts: std::collections::BTreeMap::new(),
             updated_at_unix: 0,
-            pulse_session: None,
         };
         let err =
             run_bitcoin_cli(&profile, &["getblockchaininfo".to_string()]).expect_err("no binary");

@@ -6,7 +6,7 @@ use crate::{load_wallet_session, persist_wallet_session};
 
 pub async fn run(cli: &Cli, args: &AddressArgs) -> Result<CommandOutput, AppError> {
     let mut session = load_wallet_session(cli)?;
-    let (kind, address) = match &args.kind {
+    let (kind, address, mutated) = match &args.kind {
         AddressKind::Taproot { index, new } => {
             let address = if *new {
                 session
@@ -20,7 +20,7 @@ pub async fn run(cli: &Cli, args: &AddressArgs) -> Result<CommandOutput, AppErro
                     .peek_taproot_address(index.unwrap_or(0))
                     .to_string()
             };
-            ("taproot", address)
+            ("taproot", address, *new)
         }
         AddressKind::Payment { index, new } => {
             let address = if *new {
@@ -40,10 +40,12 @@ pub async fn run(cli: &Cli, args: &AddressArgs) -> Result<CommandOutput, AppErro
                     })?
                     .to_string()
             };
-            ("payment", address)
+            ("payment", address, *new)
         }
     };
-    persist_wallet_session(&mut session)?;
+    if mutated {
+        persist_wallet_session(&mut session)?;
+    }
     Ok(CommandOutput::Address {
         kind: kind.to_string(),
         address,

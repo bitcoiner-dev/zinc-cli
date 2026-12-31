@@ -1,8 +1,9 @@
 use crate::error::AppError;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,22 +14,23 @@ pub struct LockMetadata {
 }
 
 pub struct ProfileLock {
-    path: PathBuf,
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl ProfileLock {
-    pub fn acquire(profile_path: &Path) -> Result<Self, crate::error::AppError> {
+    /// Acquire an OS advisory exclusive lock (`flock` / `LockFileEx`) on `<profile>.lock`.
+    /// Because the OS automatically releases advisory locks on process exit or SIGKILL,
+    /// crashed processes never permanently brick a profile.
+    pub fn acquire(profile_path: &Path) -> Result<Self, AppError> {
         let lock_path = profile_path.with_extension("lock");
 
         if let Some(parent) = lock_path.parent() {
-            crate::paths::create_secure_dir_all(parent).map_err(|e| {
-                crate::error::AppError::Config(format!("failed to create lock dir: {e}"))
-            })?;
+            crate::paths::create_secure_dir_all(parent)
+                .map_err(|e| AppError::Config(format!("failed to create lock dir: {e}")))?;
         }
 
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create(true);
 
         #[cfg(unix)]
         {
@@ -36,8 +38,11 @@ impl ProfileLock {
             options.mode(0o600);
         }
 
-        let file = options
+        let mut file = options
             .open(&lock_path)
+            .map_err(|e| AppError::Config(format!("failed to open lock file: {e}")))?;
+
+        file.try_lock_exclusive()
             .map_err(|_| AppError::Config("profile is locked by another instance".to_string()))?;
 
         let metadata = LockMetadata {
@@ -46,23 +51,44 @@ impl ProfileLock {
         };
         let bytes = serde_json::to_vec(&metadata)
             .map_err(|e| AppError::Internal(format!("failed to serialize lock metadata: {e}")))?;
-        (&file)
-            .write_all(&bytes)
+        file.set_len(0)
+            .map_err(|e| AppError::Config(format!("failed to truncate lock metadata: {e}")))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| AppError::Config(format!("failed to seek lock metadata: {e}")))?;
+        file.write_all(&bytes)
             .map_err(|e| AppError::Config(format!("failed to write lock metadata: {e}")))?;
-        (&file)
-            .flush()
+        file.flush()
             .map_err(|e| AppError::Config(format!("failed to flush lock metadata: {e}")))?;
 
-        Ok(Self {
-            path: lock_path,
-            _file: file,
-        })
+        Ok(Self { file })
+    }
+
+    /// Probe whether another process (or handle) currently holds an active exclusive lock
+    /// on `lock_path`. Returns `false` if the file does not exist or is stale (unheld).
+    pub fn is_actively_locked(lock_path: &Path) -> bool {
+        if !lock_path.exists() {
+            return false;
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+        else {
+            return false;
+        };
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = FileExt::unlock(&file);
+                false
+            }
+            Err(_) => true,
+        }
     }
 }
 
 impl Drop for ProfileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -89,7 +115,6 @@ mod tests {
 
     #[test]
     fn now_unix_is_after_2020() {
-        // 2020-01-01 in unix seconds; guards against a broken clock conversion.
         assert!(now_unix() > 1_577_836_800);
     }
 
@@ -106,16 +131,41 @@ mod tests {
     }
 
     #[test]
-    fn acquire_creates_lock_then_releases_on_drop() {
+    fn acquire_locks_then_releases_on_drop_and_allows_reacquire() {
         let profile_path = unique_profile_path("drop");
         let lock_file = profile_path.with_extension("lock");
 
         {
             let _lock = ProfileLock::acquire(&profile_path).expect("acquire lock");
             assert!(lock_file.exists(), "lock file should exist while held");
+            assert!(
+                ProfileLock::is_actively_locked(&lock_file),
+                "lock should report actively locked while held"
+            );
         }
-        // Dropping the guard removes the lock file.
-        assert!(!lock_file.exists(), "lock file should be gone after drop");
+        assert!(
+            !ProfileLock::is_actively_locked(&lock_file),
+            "lock should not be actively locked after drop"
+        );
+        // Reacquiring after drop succeeds even if the lock file remains on disk.
+        let reacquired = ProfileLock::acquire(&profile_path).expect("reacquire after drop");
+        drop(reacquired);
+
+        let _ = std::fs::remove_dir_all(profile_path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn stale_lock_file_does_not_block_acquire() {
+        let profile_path = unique_profile_path("stale");
+        let lock_file = profile_path.with_extension("lock");
+        std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+        // Simulate a stale lock file left behind by a SIGKILL'd process.
+        std::fs::write(&lock_file, r#"{"pid":999999,"created_at_unix":1}"#).unwrap();
+
+        assert!(!ProfileLock::is_actively_locked(&lock_file));
+        let lock = ProfileLock::acquire(&profile_path).expect("stale file must not block acquire");
+        assert!(ProfileLock::is_actively_locked(&lock_file));
+        drop(lock);
 
         let _ = std::fs::remove_dir_all(profile_path.parent().unwrap().parent().unwrap());
     }
@@ -123,7 +173,6 @@ mod tests {
     #[test]
     fn second_acquire_is_rejected_while_held() {
         let profile_path = unique_profile_path("contend");
-        // `ProfileLock` is not `Debug`, so match on the Result rather than unwrap.
         let held = ProfileLock::acquire(&profile_path);
         assert!(held.is_ok(), "first acquire should succeed");
         match ProfileLock::acquire(&profile_path) {
@@ -133,6 +182,7 @@ mod tests {
             }
             Err(other) => panic!("expected Config error, got {other:?}"),
         }
+        drop(held);
         let _ = std::fs::remove_dir_all(profile_path.parent().unwrap().parent().unwrap());
     }
 }

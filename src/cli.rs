@@ -23,7 +23,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Agent mode (machine-readable JSON output)"
+        help = "Agent mode (machine-readable JSON output; defaults to --policy-mode strict)"
     )]
     pub agent: bool,
 
@@ -39,6 +39,20 @@ pub struct Cli {
 
     #[arg(long, global = true, help = "Read password from stdin")]
     pub password_stdin: bool,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Environment variable containing 32-byte hex v3 vault DEK (default: ZINC_WALLET_KEY)"
+    )]
+    pub vault_key_env: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Path to 0600 file containing 32-byte hex v3 vault DEK"
+    )]
+    pub vault_key_file: Option<PathBuf>,
 
     #[arg(long, global = true, help = "Reveal secrets in output")]
     pub reveal: bool,
@@ -67,26 +81,9 @@ pub struct Cli {
 
     #[arg(long, global = true, help = "Override Ordinals indexer URL")]
     pub ord_url: Option<String>,
-    #[arg(long, global = true, help = "Override Pulse Oracle URL")]
-    pub pulse_url: Option<String>,
-    #[arg(long, global = true, help = "Override Pulse Oracle API Token")]
-    pub pulse_api_token: Option<String>,
 
-    #[arg(
-        long,
-        global = true,
-        help = "Disable graphical images and fallback to ASCII/Halfblocks"
-    )]
-    pub no_images: bool,
     #[arg(long, global = true, help = "Force ASCII fallback mode")]
     pub ascii: bool,
-
-    #[arg(
-        long,
-        global = true,
-        help = "Show inscription thumbnails (auto-detects best rendering)"
-    )]
-    pub thumb: bool,
 
     #[arg(
         long,
@@ -125,17 +122,13 @@ pub struct Cli {
     )]
     pub network_retries: u32,
 
-    #[arg(long, global = true, help = "Disable inscription thumbnails")]
-    pub no_thumb: bool,
-
     #[arg(
         long,
         global = true,
         value_enum,
-        default_value_t = PolicyMode::Warn,
-        help = "Policy behavior for potentially risky PSBT operations: warn|strict"
+        help = "Policy behavior for potentially risky PSBT operations: warn|strict (defaults to strict in --agent mode, warn otherwise)"
     )]
-    pub policy_mode: PolicyMode,
+    pub policy_mode: Option<PolicyMode>,
 
     #[arg(skip)]
     pub explicit_network: bool,
@@ -148,14 +141,12 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn thumb_enabled(&self) -> bool {
-        if self.no_thumb || self.no_images {
-            false
-        } else if self.thumb {
-            true
+    pub fn effective_policy_mode(&self) -> PolicyMode {
+        self.policy_mode.unwrap_or(if self.agent {
+            PolicyMode::Strict
         } else {
-            !self.agent
-        }
+            PolicyMode::Warn
+        })
     }
 }
 
@@ -167,16 +158,21 @@ pub enum Command {
     Sync(SyncArgs),
     Address(AddressArgs),
     Balance,
+    Utxo(UtxoArgs),
+    Rune(RuneArgs),
+    Message(MessageArgs),
+    Policy(PolicyArgs),
+    Schema(SchemaArgs),
+    #[cfg(feature = "mcp")]
+    Mcp(McpArgs),
     Tx(TxArgs),
     Psbt(PsbtArgs),
+    #[cfg(feature = "linked-agents")]
     #[command(hide = true)]
     Intent(IntentArgs),
+    #[cfg(feature = "linked-agents")]
     #[command(hide = true)]
     Pair(IntentPairArgs),
-    #[command(hide = true)]
-    Offer(OfferArgs),
-    #[command(hide = true)]
-    Listing(ListingArgs),
     Account(AccountArgs),
     Wait(WaitArgs),
     Snapshot(SnapshotArgs),
@@ -184,11 +180,7 @@ pub enum Command {
     Scenario(ScenarioArgs),
     Inscription(InscriptionArgs),
     Version,
-    #[cfg(feature = "ui")]
-    Dashboard,
     Doctor,
-    Insight(InsightArgs),
-    Pulse(PulseArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -209,8 +201,6 @@ pub struct SetupArgs {
     pub default_esplora_url: Option<String>,
     #[arg(long)]
     pub default_ord_url: Option<String>,
-    #[arg(long)]
-    pub default_pulse_url: Option<String>,
     #[arg(long)]
     pub restore_mnemonic: Option<String>,
     #[arg(long)]
@@ -247,6 +237,16 @@ pub enum WalletAction {
         scheme: Option<String>,
         #[arg(long)]
         payment_address_type: Option<String>,
+        #[arg(
+            long,
+            help = "Environment variable containing optional BIP-39 passphrase (exact bytes, never trimmed)"
+        )]
+        passphrase_env: Option<String>,
+        #[arg(
+            long,
+            help = "Read optional BIP-39 passphrase from stdin (strips only a single trailing newline; mutually exclusive with --password-stdin)"
+        )]
+        passphrase_stdin: bool,
         #[arg(long)]
         overwrite: bool,
     },
@@ -265,11 +265,23 @@ pub enum WalletAction {
         scheme: Option<String>,
         #[arg(long)]
         payment_address_type: Option<String>,
+        #[arg(
+            long,
+            help = "Environment variable containing optional BIP-39 passphrase (exact bytes, never trimmed)"
+        )]
+        passphrase_env: Option<String>,
+        #[arg(
+            long,
+            help = "Read optional BIP-39 passphrase from stdin (strips only a single trailing newline; mutually exclusive with --password-stdin)"
+        )]
+        passphrase_stdin: bool,
         #[arg(long)]
         overwrite: bool,
     },
     Info,
     RevealMnemonic,
+    /// Migrate a legacy v1/v2 password vault profile to version-3 vault encryption.
+    Migrate,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -333,10 +345,15 @@ pub enum PsbtAction {
         to: String,
         #[arg(long)]
         amount_sats: u64,
-        #[arg(long)]
-        fee_rate: u64,
+        #[arg(long, help = "Fee rate in sat/vB (fractional values supported)")]
+        fee_rate: f64,
         #[arg(long)]
         out_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Preview PSBT and psbt_sha256 without writing files or persisting wallet state"
+        )]
+        dry_run: bool,
     },
     Analyze {
         #[arg(long)]
@@ -345,6 +362,11 @@ pub enum PsbtAction {
         psbt_file: Option<PathBuf>,
         #[arg(long)]
         psbt_stdin: bool,
+        #[arg(
+            long,
+            help = "Skip live Esplora/Ord sync and perform offline read-only inspection"
+        )]
+        offline: bool,
     },
     Sign {
         #[arg(long)]
@@ -361,6 +383,11 @@ pub enum PsbtAction {
         finalize: bool,
         #[arg(long)]
         out_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Verify policy and preview without signing or writing files"
+        )]
+        dry_run: bool,
     },
     Broadcast {
         #[arg(long)]
@@ -369,27 +396,22 @@ pub enum PsbtAction {
         psbt_file: Option<PathBuf>,
         #[arg(long)]
         psbt_stdin: bool,
+        #[arg(
+            long,
+            help = "Verify policy and preview deterministic txid/psbt_sha256 without broadcasting"
+        )]
+        dry_run: bool,
     },
 }
 
-#[derive(Parser, Debug, Clone)]
-pub struct OfferArgs {
-    #[command(subcommand)]
-    pub action: OfferAction,
-}
-
-#[derive(Parser, Debug, Clone)]
-pub struct ListingArgs {
-    #[command(subcommand)]
-    pub action: ListingAction,
-}
-
+#[cfg(feature = "linked-agents")]
 #[derive(Parser, Debug, Clone)]
 pub struct IntentArgs {
     #[command(subcommand)]
     pub action: IntentAction,
 }
 
+#[cfg(feature = "linked-agents")]
 #[derive(Subcommand, Debug, Clone)]
 pub enum IntentAction {
     Pair(IntentPairArgs),
@@ -408,7 +430,7 @@ pub enum IntentAction {
         agent_secret_key_hex: Option<String>,
         #[arg(long = "relay")]
         relay: Vec<String>,
-        #[arg(long, default_value = "regtest")]
+        #[arg(long, default_value = "bitcoin")]
         network: String,
     },
     WaitReceipt {
@@ -447,12 +469,14 @@ pub enum IntentAction {
     },
 }
 
+#[cfg(feature = "linked-agents")]
 #[derive(Parser, Debug, Clone)]
 pub struct IntentPairArgs {
     #[command(subcommand)]
     pub action: IntentPairAction,
 }
 
+#[cfg(feature = "linked-agents")]
 #[derive(Subcommand, Debug, Clone)]
 pub enum IntentPairAction {
     Start {
@@ -464,7 +488,7 @@ pub enum IntentPairAction {
         agent_secret_key_hex: Option<String>,
         #[arg(long = "relay")]
         relay: Vec<String>,
-        #[arg(long, default_value = "regtest")]
+        #[arg(long, default_value = "bitcoin")]
         network: String,
         #[arg(long)]
         show_json: bool,
@@ -509,267 +533,6 @@ pub enum IntentPairAction {
         pairing_id: String,
         #[arg(long)]
         now_unix: Option<u64>,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum OfferAction {
-    Create {
-        #[arg(long)]
-        inscription: String,
-        #[arg(long, alias = "ask-sats")]
-        amount: u64,
-        #[arg(long)]
-        fee_rate: u64,
-        #[arg(long, default_value_t = 3600)]
-        expires_in_secs: u64,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long)]
-        nonce: Option<u64>,
-        #[arg(long)]
-        publisher_pubkey_hex: Option<String>,
-        #[arg(long)]
-        seller_payout_address: Option<String>,
-        #[arg(long)]
-        submit_ord: bool,
-        #[arg(long)]
-        offer_out_file: Option<PathBuf>,
-        #[arg(long)]
-        psbt_out_file: Option<PathBuf>,
-    },
-    Publish {
-        #[arg(long)]
-        offer_json: Option<String>,
-        #[arg(long)]
-        offer_file: Option<PathBuf>,
-        #[arg(long)]
-        offer_stdin: bool,
-        #[arg(long)]
-        secret_key_hex: String,
-        #[arg(long)]
-        relay: Vec<String>,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    Discover {
-        #[arg(long)]
-        relay: Vec<String>,
-        #[arg(long, default_value_t = 256)]
-        limit: usize,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    SubmitOrd {
-        #[arg(long)]
-        psbt: Option<String>,
-        #[arg(long)]
-        psbt_file: Option<PathBuf>,
-        #[arg(long)]
-        psbt_stdin: bool,
-    },
-    ListOrd,
-    Accept {
-        #[arg(long)]
-        offer_json: Option<String>,
-        #[arg(long)]
-        offer_file: Option<PathBuf>,
-        #[arg(long)]
-        offer_stdin: bool,
-        #[arg(long)]
-        expect_inscription: Option<String>,
-        #[arg(long)]
-        expect_ask_sats: Option<u64>,
-        #[arg(long)]
-        dry_run: bool,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum ListingAction {
-    Sell {
-        #[arg(long)]
-        inscription: String,
-        #[arg(long, alias = "ask-sats")]
-        amount: u64,
-        #[arg(long)]
-        fee_rate: u64,
-        #[arg(long)]
-        coordinator_pubkey_hex: String,
-        #[arg(long, default_value_t = 3600)]
-        expires_in_secs: u64,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long)]
-        nonce: Option<u64>,
-        #[arg(long)]
-        seller_payout_address: Option<String>,
-        #[arg(long)]
-        recovery_address: Option<String>,
-        #[arg(long, help = "Sign and broadcast TX1 so the listing becomes buyable")]
-        activate: bool,
-        #[arg(long, help = "When activating, sign TX1 but do not broadcast")]
-        dry_run: bool,
-        #[arg(long = "relay")]
-        relay: Vec<String>,
-        #[arg(long)]
-        secret_key_hex: Option<String>,
-        #[arg(long)]
-        listing_out_file: Option<PathBuf>,
-        #[arg(long)]
-        tx1_out_file: Option<PathBuf>,
-        #[arg(long)]
-        sale_psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        recovery_psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        signed_tx1_out_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    Create {
-        #[arg(long)]
-        inscription: String,
-        #[arg(long, alias = "ask-sats")]
-        amount: u64,
-        #[arg(long)]
-        fee_rate: u64,
-        #[arg(long)]
-        coordinator_pubkey_hex: String,
-        #[arg(long, default_value_t = 3600)]
-        expires_in_secs: u64,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long)]
-        nonce: Option<u64>,
-        #[arg(long)]
-        seller_payout_address: Option<String>,
-        #[arg(long)]
-        recovery_address: Option<String>,
-        #[arg(long)]
-        listing_out_file: Option<PathBuf>,
-        #[arg(long)]
-        tx1_out_file: Option<PathBuf>,
-        #[arg(long)]
-        sale_psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        recovery_psbt_out_file: Option<PathBuf>,
-    },
-    Activate {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        signed_tx1_out_file: Option<PathBuf>,
-    },
-    Publish {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long)]
-        secret_key_hex: String,
-        #[arg(long)]
-        relay: Vec<String>,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    Discover {
-        #[arg(long)]
-        relay: Vec<String>,
-        #[arg(long, default_value_t = 256)]
-        limit: usize,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-    },
-    Buy {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long)]
-        expect_inscription: Option<String>,
-        #[arg(long)]
-        expect_ask_sats: Option<u64>,
-        #[arg(long)]
-        listing_out_file: Option<PathBuf>,
-        #[arg(long)]
-        psbt_out_file: Option<PathBuf>,
-    },
-    CoordinatorSign {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long)]
-        secret_key_hex: String,
-        #[arg(long)]
-        created_at_unix: Option<u64>,
-        #[arg(long)]
-        listing_out_file: Option<PathBuf>,
-        #[arg(long)]
-        psbt_out_file: Option<PathBuf>,
-    },
-    Finalize {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long)]
-        broadcast: bool,
-        #[arg(long)]
-        finalized_psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        tx_hex_out_file: Option<PathBuf>,
-    },
-    Purchase {
-        #[arg(long)]
-        listing_json: Option<String>,
-        #[arg(long)]
-        listing_file: Option<PathBuf>,
-        #[arg(long)]
-        listing_stdin: bool,
-        #[arg(long = "relay")]
-        relay: Vec<String>,
-        #[arg(long)]
-        expect_inscription: Option<String>,
-        #[arg(long)]
-        expect_ask_sats: Option<u64>,
-        #[arg(long, default_value_t = 256)]
-        limit: usize,
-        #[arg(long, default_value_t = 5000)]
-        timeout_ms: u64,
-        #[arg(long)]
-        coordinator_secret_key_hex: Option<String>,
-        #[arg(long)]
-        finalize: bool,
-        #[arg(long)]
-        broadcast: bool,
-        #[arg(long)]
-        listing_out_file: Option<PathBuf>,
-        #[arg(long)]
-        psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        finalized_psbt_out_file: Option<PathBuf>,
-        #[arg(long)]
-        tx_hex_out_file: Option<PathBuf>,
     },
 }
 
@@ -851,247 +614,6 @@ pub enum LockAction {
 }
 
 #[derive(Parser, Debug, Clone)]
-pub struct InsightArgs {
-    #[command(subcommand)]
-    pub action: InsightAction,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum InsightAction {
-    #[command(about = "Appraise all assets in the current wallet")]
-    Appraise {
-        #[arg(long, help = "Only show assets with a known collection")]
-        known_only: bool,
-    },
-    #[command(about = "Search for a collection by name")]
-    Search {
-        #[arg(index = 1, help = "Search query")]
-        query: String,
-    },
-    #[command(about = "One-shot portfolio snapshot for agents")]
-    Snapshot {
-        #[arg(long, help = "Agent mode (one-shot JSON payload)")]
-        agent: bool,
-    },
-    #[command(about = "Deterministic sell-side recommendations")]
-    RecommendSell {
-        #[arg(long, help = "Agent mode (one-shot JSON payload)")]
-        agent: bool,
-        #[arg(long, default_value = "balanced")]
-        strategy: String,
-        #[arg(long, default_value_t = 20)]
-        max: usize,
-        #[arg(long, default_value_t = 0.65)]
-        min_confidence: f64,
-    },
-    #[command(hide = true, about = "Service-backed hosted market workflows")]
-    Market {
-        #[command(subcommand)]
-        action: MarketAction,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum MarketAction {
-    Listings {
-        #[arg(long)]
-        collection_slug: Option<String>,
-        #[arg(long)]
-        inscription_id: Option<String>,
-        #[arg(long)]
-        seller_address: Option<String>,
-        #[arg(long)]
-        sort: Option<String>,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    Sales {
-        #[arg(long)]
-        collection_slug: Option<String>,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    CollectionInscriptions {
-        #[arg(long)]
-        slug: String,
-        #[arg(long)]
-        sort: Option<String>,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    BuyPreflight {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        listing_id: String,
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        expect_price_sats: Option<u64>,
-        #[arg(long)]
-        raw_out_file: Option<PathBuf>,
-    },
-    BuySubmit {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        expect_inscription: String,
-        #[arg(long)]
-        expect_listing_id: String,
-        #[arg(long)]
-        expect_price_sats: u64,
-        #[arg(long)]
-        expect_seller_address: Option<String>,
-        #[arg(long)]
-        expect_buyer_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    ListPreflight {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    ListSubmit {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        expect_inscription: String,
-        #[arg(long)]
-        expect_price_sats: u64,
-        #[arg(long)]
-        expect_seller_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    Delist {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        expect_inscription: String,
-        #[arg(long)]
-        expect_listing_id: String,
-        #[arg(long)]
-        expect_seller_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    Offers {
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        history: bool,
-        #[arg(long)]
-        page: Option<u64>,
-    },
-    OfferCreate {
-        #[arg(long)]
-        collection_slug: String,
-        #[arg(long)]
-        submit: bool,
-        #[arg(long)]
-        expect_inscription: Option<String>,
-        #[arg(long)]
-        expect_price_sats: Option<u64>,
-        #[arg(long)]
-        expect_buyer_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    OfferCancel {
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        offer_id: String,
-    },
-    OfferReject {
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        offer_id: String,
-    },
-    OfferAccept {
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        offer_id: String,
-        #[arg(long)]
-        submit: bool,
-        #[arg(long)]
-        expect_price_sats: Option<u64>,
-        #[arg(long)]
-        expect_seller_address: Option<String>,
-        #[arg(long)]
-        expect_buyer_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    OfferCounter {
-        #[arg(long)]
-        inscription_id: String,
-        #[arg(long)]
-        offer_id: String,
-        #[arg(long)]
-        submit: bool,
-        #[arg(long)]
-        reject: bool,
-        #[arg(long)]
-        accept: bool,
-        #[arg(long)]
-        expect_price_sats: Option<u64>,
-        #[arg(long)]
-        expect_seller_address: Option<String>,
-        #[arg(long)]
-        expect_buyer_address: Option<String>,
-        #[arg(long)]
-        json: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    MyOffers {
-        #[arg(long)]
-        view: Option<String>,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-}
-
-#[derive(Parser, Debug, Clone)]
 pub struct ScenarioArgs {
     #[command(subcommand)]
     pub action: ScenarioAction,
@@ -1121,101 +643,332 @@ pub enum ScenarioAction {
     },
 }
 
+#[derive(Parser, Debug, Clone)]
+pub struct InscriptionArgs {
+    #[command(subcommand)]
+    pub action: InscriptionAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum InscriptionAction {
+    List {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct UtxoArgs {
+    #[command(subcommand)]
+    pub action: UtxoAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum UtxoAction {
+    /// List wallet UTXOs with confirmation and asset-protection metadata
+    List {
+        #[arg(long, help = "Maximum number of UTXOs to return")]
+        limit: Option<usize>,
+        #[arg(
+            long,
+            help = "Only include cardinal spendable UTXOs (exclude inscriptions, runes, and rare sats)"
+        )]
+        spendable_only: bool,
+        #[arg(long, help = "Run live Esplora + Ord sync before listing UTXOs")]
+        sync: bool,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct RuneArgs {
+    #[command(subcommand)]
+    pub action: RuneAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum RuneAction {
+    /// List wallet Rune balances
+    List {
+        #[arg(long, help = "Maximum number of Rune balances to return")]
+        limit: Option<usize>,
+        #[arg(long, help = "Run live Esplora + Ord sync before listing Runes")]
+        sync: bool,
+    },
+    /// Build an audited Rune transfer PSBT with live sync, spending guardrails, and Shield analysis
+    Send {
+        #[arg(long, help = "Rune ID (block:tx) or spaced/unspaced Rune name")]
+        rune: String,
+        #[arg(long, help = "Recipient Bitcoin address")]
+        to: String,
+        #[arg(
+            long,
+            help = "Rune amount as decimal (e.g. 1.5 using divisibility) or raw u128 base units"
+        )]
+        amount: String,
+        #[arg(long, help = "Fee rate in sat/vB (fractional values supported)")]
+        fee_rate: f64,
+        #[arg(long, help = "Write resulting PSBT base64 to file")]
+        out_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Preview PSBT, psbt_sha256, and Shield analysis without writing files or persisting state"
+        )]
+        dry_run: bool,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum MessageProofFormatArg {
+    BareBase64,
+    Prefixed,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct MessageArgs {
+    #[command(subcommand)]
+    pub action: MessageAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MessageAction {
+    /// Create a BIP-322 simple message proof for an owned wallet address (Seed profile required)
+    Sign {
+        #[arg(long, help = "Owned Bitcoin address to sign with")]
+        address: String,
+        #[arg(long, help = "Exact UTF-8 message string to sign (never trimmed)")]
+        message: String,
+        #[arg(
+            long,
+            value_enum,
+            help = "Proof encoding format: bare-base64 (default) or prefixed (smp...)"
+        )]
+        format: Option<MessageProofFormatArg>,
+    },
+    /// Verify a BIP-322 simple message proof offline (no wallet profile required)
+    Verify {
+        #[arg(long, help = "Bitcoin address that purportedly signed the message")]
+        address: String,
+        #[arg(long, help = "Exact UTF-8 message string (never trimmed)")]
+        message: String,
+        #[arg(long, help = "BIP-322 simple signature proof")]
+        signature: String,
+        #[arg(
+            long,
+            value_enum,
+            help = "Proof encoding format (auto-detected from 'smp' prefix when omitted)"
+        )]
+        format: Option<MessageProofFormatArg>,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub action: PolicyAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PolicyAction {
+    /// Show active merged spending guardrails and their sources (user / system)
+    Show,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct SchemaArgs {
+    /// Optional command path filter (e.g. "psbt create" or "balance")
+    pub command: Vec<String>,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Parser, Debug, Clone)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: McpAction,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpAction {
+    /// Serve Zinc wallet tools over stdio JSON-RPC 2.0 (Model Context Protocol)
+    Serve,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{
-        Cli, Command, InsightAction, InsightArgs, IntentAction, IntentPairAction, ListingAction,
-        ListingArgs, MarketAction, OfferAction, PulseAction, PulseArgs, PulseOrdnetAction,
-    };
+    use super::{Cli, Command, InscriptionAction, PolicyMode, PsbtAction, WalletAction};
     use clap::Parser;
-    use std::path::PathBuf;
 
     #[test]
-    fn parses_global_thumb_switch() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "--thumb",
-            "offer",
-            "discover",
-            "--relay",
-            "wss://relay.example",
-        ])
-        .expect("cli parse");
+    fn agent_mode_defaults_to_strict_policy_human_defaults_to_warn() {
+        let human = Cli::try_parse_from(["zinc-cli", "balance"]).expect("parse human");
+        assert_eq!(human.effective_policy_mode(), PolicyMode::Warn);
 
-        assert!(cli.thumb_enabled());
+        let agent = Cli::try_parse_from(["zinc-cli", "--agent", "balance"]).expect("parse agent");
+        assert_eq!(agent.effective_policy_mode(), PolicyMode::Strict);
+
+        let agent_warn =
+            Cli::try_parse_from(["zinc-cli", "--agent", "--policy-mode", "warn", "balance"])
+                .expect("parse agent warn override");
+        assert_eq!(agent_warn.effective_policy_mode(), PolicyMode::Warn);
     }
 
     #[test]
-    fn defaults_global_thumb_switch() {
+    fn parses_fractional_fee_rate_and_dry_run_flags() {
         let cli = Cli::try_parse_from([
             "zinc-cli",
-            "offer",
-            "discover",
-            "--relay",
-            "wss://relay.example",
+            "psbt",
+            "create",
+            "--to",
+            "bc1qexample",
+            "--amount-sats",
+            "5000",
+            "--fee-rate",
+            "1.5",
+            "--dry-run",
         ])
-        .expect("cli parse");
-
-        // Should default to true because output mode is human by default
-        assert!(cli.thumb_enabled());
-        assert!(!cli.no_thumb);
-    }
-
-    #[test]
-    fn parses_offer_publish_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "offer",
-            "publish",
-            "--offer-json",
-            "{\"version\":1}",
-            "--secret-key-hex",
-            "abc123",
-            "--relay",
-            "wss://relay.example",
-        ])
-        .expect("cli parse");
+        .expect("parse psbt create");
 
         match cli.command {
-            Command::Offer(args) => match args.action {
-                OfferAction::Publish {
-                    relay,
-                    secret_key_hex,
-                    ..
+            Command::Psbt(args) => match args.action {
+                PsbtAction::Create {
+                    fee_rate, dry_run, ..
                 } => {
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(secret_key_hex, "abc123");
+                    assert!((fee_rate - 1.5).abs() < f64::EPSILON);
+                    assert!(dry_run);
                 }
-                _ => panic!("expected offer publish action"),
+                _ => panic!("expected psbt create"),
             },
-            _ => panic!("expected offer command"),
+            _ => panic!("expected psbt command"),
         }
     }
 
     #[test]
-    fn parses_intent_fixture_generate_subcommand() {
-        let cli = Cli::try_parse_from([
+    fn parses_psbt_analyze_offline_and_inscription_limit_and_wallet_migrate() {
+        let analyze = Cli::try_parse_from([
             "zinc-cli",
-            "intent",
-            "fixture-generate",
-            "--now-unix",
-            "1710000000",
+            "psbt",
+            "analyze",
+            "--psbt",
+            "cHNidP8=",
+            "--offline",
         ])
-        .expect("cli parse");
+        .expect("parse analyze offline");
+        assert!(matches!(
+            analyze.command,
+            Command::Psbt(args) if matches!(args.action, PsbtAction::Analyze { offline: true, .. })
+        ));
 
-        match cli.command {
-            Command::Intent(args) => match args.action {
-                IntentAction::FixtureGenerate { now_unix, .. } => {
-                    assert_eq!(now_unix, Some(1_710_000_000));
-                }
-                _ => panic!("expected intent fixture-generate action"),
-            },
-            _ => panic!("expected intent command"),
-        }
+        let ins = Cli::try_parse_from(["zinc-cli", "inscription", "list", "--limit", "5"])
+            .expect("parse inscription list limit");
+        assert!(matches!(
+            ins.command,
+            Command::Inscription(args) if matches!(args.action, InscriptionAction::List { limit: Some(5) })
+        ));
+
+        let migrate =
+            Cli::try_parse_from(["zinc-cli", "wallet", "migrate"]).expect("parse wallet migrate");
+        assert!(matches!(
+            migrate.command,
+            Command::Wallet(args) if matches!(args.action, WalletAction::Migrate)
+        ));
     }
 
     #[test]
-    fn parses_intent_pair_start_subcommand() {
+    fn parses_wave2_subcommands_and_passphrase_flags() {
+        use super::{MessageAction, PolicyAction, RuneAction, UtxoAction};
+
+        let utxo = Cli::try_parse_from([
+            "zinc-cli",
+            "utxo",
+            "list",
+            "--limit",
+            "10",
+            "--spendable-only",
+            "--sync",
+        ])
+        .expect("parse utxo list");
+        assert!(matches!(
+            utxo.command,
+            Command::Utxo(args) if matches!(
+                args.action,
+                UtxoAction::List {
+                    limit: Some(10),
+                    spendable_only: true,
+                    sync: true
+                }
+            )
+        ));
+
+        let rune_send = Cli::try_parse_from([
+            "zinc-cli",
+            "rune",
+            "send",
+            "--rune",
+            "840000:1",
+            "--to",
+            "bc1qexample",
+            "--amount",
+            "12.5",
+            "--fee-rate",
+            "2.25",
+            "--dry-run",
+        ])
+        .expect("parse rune send");
+        assert!(matches!(
+            rune_send.command,
+            Command::Rune(args) if matches!(args.action, RuneAction::Send { dry_run: true, .. })
+        ));
+
+        let init_pp = Cli::try_parse_from([
+            "zinc-cli",
+            "wallet",
+            "init",
+            "--passphrase-env",
+            "MY_PASSPHRASE",
+        ])
+        .expect("parse wallet init passphrase-env");
+        assert!(matches!(
+            init_pp.command,
+            Command::Wallet(args) if matches!(
+                args.action,
+                WalletAction::Init { passphrase_env: Some(_), passphrase_stdin: false, .. }
+            )
+        ));
+
+        let msg_verify = Cli::try_parse_from([
+            "zinc-cli",
+            "message",
+            "verify",
+            "--address",
+            "tb1pexample",
+            "--message",
+            "hello",
+            "--signature",
+            "sig",
+        ])
+        .expect("parse message verify");
+        assert!(matches!(
+            msg_verify.command,
+            Command::Message(args) if matches!(args.action, MessageAction::Verify { .. })
+        ));
+
+        let pol = Cli::try_parse_from(["zinc-cli", "policy", "show"]).expect("parse policy show");
+        assert!(matches!(
+            pol.command,
+            Command::Policy(args) if matches!(args.action, PolicyAction::Show)
+        ));
+
+        let schema = Cli::try_parse_from(["zinc-cli", "schema", "psbt create"])
+            .expect("parse schema with filter");
+        assert!(matches!(schema.command, Command::Schema(args) if args.command == ["psbt create"]));
+    }
+
+    #[cfg(feature = "linked-agents")]
+    #[test]
+    fn parses_linked_agents_subcommands() {
+        use super::{IntentAction, IntentPairAction};
+
         let cli = Cli::try_parse_from([
             "zinc-cli",
             "intent",
@@ -1227,8 +980,6 @@ mod tests {
             "900",
             "--relay",
             "wss://relay.one",
-            "--relay",
-            "wss://relay.two",
         ])
         .expect("cli parse");
 
@@ -1239,15 +990,11 @@ mod tests {
                         network,
                         expires_in_secs,
                         relay,
-                        show_json,
-                        no_wait,
                         ..
                     } => {
                         assert_eq!(network, "signet");
                         assert_eq!(expires_in_secs, Some(900));
-                        assert_eq!(relay, vec!["wss://relay.one", "wss://relay.two"]);
-                        assert!(!show_json);
-                        assert!(!no_wait);
+                        assert_eq!(relay, vec!["wss://relay.one"]);
                     }
                     _ => panic!("expected intent pair start action"),
                 },
@@ -1256,885 +1003,4 @@ mod tests {
             _ => panic!("expected intent command"),
         }
     }
-
-    #[test]
-    fn parses_intent_pair_finish_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "intent",
-            "pair",
-            "finish",
-            "--request-file",
-            "/tmp/request.json",
-            "--ack-file",
-            "/tmp/ack.json",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Intent(args) => match args.action {
-                IntentAction::Pair(pair_args) => match pair_args.action {
-                    IntentPairAction::Finish {
-                        request_file,
-                        ack_file,
-                        ..
-                    } => {
-                        assert_eq!(
-                            request_file.as_deref().map(|p| p.display().to_string()),
-                            Some("/tmp/request.json".to_string())
-                        );
-                        assert_eq!(
-                            ack_file.as_deref().map(|p| p.display().to_string()),
-                            Some("/tmp/ack.json".to_string())
-                        );
-                    }
-                    _ => panic!("expected intent pair finish action"),
-                },
-                _ => panic!("expected intent pair action"),
-            },
-            _ => panic!("expected intent command"),
-        }
-    }
-
-    #[test]
-    fn parses_intent_send_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "intent",
-            "send",
-            "--pairing-id",
-            "abcd1234",
-            "--payload-json",
-            "{\"action\":\"buildBuyerOffer\",\"params\":{\"inscriptionId\":\"insc1\",\"sellerOutpoint\":\"tx:0\",\"askSats\":12345,\"feeRateSatVb\":2}}",
-            "--network",
-            "regtest",
-            "--expires-in-secs",
-            "180",
-            "--nonce",
-            "7",
-            "--relay",
-            "wss://nostr.example",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Intent(args) => match args.action {
-                IntentAction::Send {
-                    pairing_id,
-                    network,
-                    expires_in_secs,
-                    nonce,
-                    relay,
-                    ..
-                } => {
-                    assert_eq!(pairing_id, "abcd1234");
-                    assert_eq!(network, "regtest");
-                    assert_eq!(expires_in_secs, Some(180));
-                    assert_eq!(nonce, Some(7));
-                    assert_eq!(relay, vec!["wss://nostr.example".to_string()]);
-                }
-                _ => panic!("expected intent send action"),
-            },
-            _ => panic!("expected intent command"),
-        }
-    }
-
-    #[test]
-    fn parses_intent_wait_receipt_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "intent",
-            "wait-receipt",
-            "--pairing-id",
-            "abcd1234",
-            "--intent-id",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "--timeout-ms",
-            "45000",
-            "--relay",
-            "wss://nostr.example",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Intent(args) => match args.action {
-                IntentAction::WaitReceipt {
-                    pairing_id,
-                    intent_id,
-                    timeout_ms,
-                    relay,
-                    allow_unknown_intent_action,
-                    ..
-                } => {
-                    assert_eq!(pairing_id, "abcd1234");
-                    assert_eq!(
-                        intent_id,
-                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    );
-                    assert_eq!(timeout_ms, 45_000);
-                    assert_eq!(relay, vec!["wss://nostr.example".to_string()]);
-                    assert!(!allow_unknown_intent_action);
-                }
-                _ => panic!("expected intent wait-receipt action"),
-            },
-            _ => panic!("expected intent command"),
-        }
-    }
-
-    #[test]
-    fn parses_intent_wait_receipt_allow_unknown_action_flag() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "intent",
-            "wait-receipt",
-            "--pairing-id",
-            "abcd1234",
-            "--intent-id",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "--allow-unknown-intent-action",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Intent(args) => match args.action {
-                IntentAction::WaitReceipt {
-                    allow_unknown_intent_action,
-                    ..
-                } => {
-                    assert!(allow_unknown_intent_action);
-                }
-                _ => panic!("expected intent wait-receipt action"),
-            },
-            _ => panic!("expected intent command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_start_alias_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "pair",
-            "start",
-            "--network",
-            "signet",
-            "--show-json",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Start {
-                    network, show_json, ..
-                } => {
-                    assert_eq!(network, "signet");
-                    assert!(show_json);
-                }
-                _ => panic!("expected pair start action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_start_no_wait_flag() {
-        let cli =
-            Cli::try_parse_from(["zinc-cli", "pair", "start", "--no-wait"]).expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Start { no_wait, .. } => {
-                    assert!(no_wait);
-                }
-                _ => panic!("expected pair start action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_finish_alias_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "pair",
-            "finish",
-            "--request-file",
-            "/tmp/request.json",
-            "--ack-file",
-            "/tmp/ack.json",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Finish {
-                    request_file,
-                    ack_file,
-                    ..
-                } => {
-                    assert_eq!(
-                        request_file.as_deref().map(|p| p.display().to_string()),
-                        Some("/tmp/request.json".to_string())
-                    );
-                    assert_eq!(
-                        ack_file.as_deref().map(|p| p.display().to_string()),
-                        Some("/tmp/ack.json".to_string())
-                    );
-                }
-                _ => panic!("expected pair finish action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_finish_ack_code_without_request_flags() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "pair",
-            "finish",
-            "--ack-code",
-            "zincack1_deadbeef",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Finish {
-                    request_json,
-                    request_file,
-                    ack_json,
-                    ack_file,
-                    ack_code,
-                    ..
-                } => {
-                    assert!(request_json.is_none());
-                    assert!(request_file.is_none());
-                    assert!(ack_json.is_none());
-                    assert!(ack_file.is_none());
-                    assert_eq!(ack_code, Some("zincack1_deadbeef".to_string()));
-                }
-                _ => panic!("expected pair finish action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_list_alias_subcommand() {
-        let cli = Cli::try_parse_from(["zinc-cli", "pair", "list"]).expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::List {} => {}
-                _ => panic!("expected pair list action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_show_alias_subcommand() {
-        let cli = Cli::try_parse_from(["zinc-cli", "pair", "show", "--pairing-id", "deadbeef"])
-            .expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Show { pairing_id } => {
-                    assert_eq!(pairing_id, "deadbeef".to_string());
-                }
-                _ => panic!("expected pair show action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_pair_revoke_alias_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "pair",
-            "revoke",
-            "--pairing-id",
-            "deadbeef",
-            "--now-unix",
-            "1710000000",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Pair(args) => match args.action {
-                IntentPairAction::Revoke {
-                    pairing_id,
-                    now_unix,
-                } => {
-                    assert_eq!(pairing_id, "deadbeef".to_string());
-                    assert_eq!(now_unix, Some(1_710_000_000));
-                }
-                _ => panic!("expected pair revoke action"),
-            },
-            _ => panic!("expected pair command"),
-        }
-    }
-
-    #[test]
-    fn parses_offer_discover_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "offer",
-            "discover",
-            "--relay",
-            "wss://relay.example",
-            "--limit",
-            "50",
-            "--timeout-ms",
-            "2000",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Offer(args) => match args.action {
-                OfferAction::Discover {
-                    relay,
-                    limit,
-                    timeout_ms,
-                } => {
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(limit, 50);
-                    assert_eq!(timeout_ms, 2000);
-                }
-                _ => panic!("expected offer discover action"),
-            },
-            _ => panic!("expected offer command"),
-        }
-    }
-
-    #[test]
-    fn parses_offer_create_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "offer",
-            "create",
-            "--inscription",
-            "inscription123",
-            "--amount",
-            "1234",
-            "--fee-rate",
-            "2",
-            "--expires-in-secs",
-            "7200",
-            "--publisher-pubkey-hex",
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-            "--seller-payout-address",
-            "bcrt1qexample0000000000000000000000000000000",
-            "--submit-ord",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Offer(args) => match args.action {
-                OfferAction::Create {
-                    inscription,
-                    amount,
-                    fee_rate,
-                    expires_in_secs,
-                    publisher_pubkey_hex,
-                    seller_payout_address,
-                    submit_ord,
-                    ..
-                } => {
-                    assert_eq!(inscription, "inscription123");
-                    assert_eq!(amount, 1234);
-                    assert_eq!(fee_rate, 2);
-                    assert_eq!(expires_in_secs, 7200);
-                    assert_eq!(
-                        publisher_pubkey_hex.as_deref(),
-                        Some("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
-                    );
-                    assert_eq!(
-                        seller_payout_address.as_deref(),
-                        Some("bcrt1qexample0000000000000000000000000000000")
-                    );
-                    assert!(submit_ord);
-                }
-                _ => panic!("expected offer create action"),
-            },
-            _ => panic!("expected offer command"),
-        }
-    }
-
-    #[test]
-    fn parses_offer_accept_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "offer",
-            "accept",
-            "--offer-json",
-            "{\"version\":1}",
-            "--expect-inscription",
-            "inscription123",
-            "--expect-ask-sats",
-            "1234",
-            "--dry-run",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Offer(args) => match args.action {
-                OfferAction::Accept {
-                    offer_json,
-                    expect_inscription,
-                    expect_ask_sats,
-                    dry_run,
-                    ..
-                } => {
-                    assert_eq!(offer_json.as_deref(), Some("{\"version\":1}"));
-                    assert_eq!(expect_inscription.as_deref(), Some("inscription123"));
-                    assert_eq!(expect_ask_sats, Some(1234));
-                    assert!(dry_run);
-                }
-                _ => panic!("expected offer accept action"),
-            },
-            _ => panic!("expected offer command"),
-        }
-    }
-
-    #[test]
-    fn parses_listing_create_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "create",
-            "--inscription",
-            "inscription123",
-            "--amount",
-            "1234",
-            "--fee-rate",
-            "2",
-            "--coordinator-pubkey-hex",
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-            "--expires-in-secs",
-            "7200",
-            "--listing-out-file",
-            "listing.json",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Create {
-                    inscription,
-                    amount,
-                    fee_rate,
-                    coordinator_pubkey_hex,
-                    expires_in_secs,
-                    listing_out_file,
-                    ..
-                } => {
-                    assert_eq!(inscription, "inscription123");
-                    assert_eq!(amount, 1234);
-                    assert_eq!(fee_rate, 2);
-                    assert_eq!(
-                        coordinator_pubkey_hex,
-                        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-                    );
-                    assert_eq!(expires_in_secs, 7200);
-                    assert_eq!(listing_out_file.unwrap(), PathBuf::from("listing.json"));
-                }
-                _ => panic!("expected listing create action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-    }
-
-    #[test]
-    fn parses_listing_sell_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "sell",
-            "--inscription",
-            "inscription123",
-            "--amount",
-            "1234",
-            "--fee-rate",
-            "2",
-            "--coordinator-pubkey-hex",
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-            "--activate",
-            "--dry-run",
-            "--relay",
-            "wss://relay.example",
-            "--secret-key-hex",
-            "abc123",
-            "--listing-out-file",
-            "listing.json",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Sell {
-                    inscription,
-                    amount,
-                    fee_rate,
-                    coordinator_pubkey_hex,
-                    activate,
-                    dry_run,
-                    relay,
-                    secret_key_hex,
-                    listing_out_file,
-                    ..
-                } => {
-                    assert_eq!(inscription, "inscription123");
-                    assert_eq!(amount, 1234);
-                    assert_eq!(fee_rate, 2);
-                    assert_eq!(
-                        coordinator_pubkey_hex,
-                        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-                    );
-                    assert!(activate);
-                    assert!(dry_run);
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(secret_key_hex.as_deref(), Some("abc123"));
-                    assert_eq!(listing_out_file.unwrap(), PathBuf::from("listing.json"));
-                }
-                _ => panic!("expected listing sell action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-    }
-
-    #[test]
-    fn parses_listing_activate_subcommand() {
-        let cli = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "activate",
-            "--listing-json",
-            "{\"version\":1}",
-            "--dry-run",
-        ])
-        .expect("cli parse");
-
-        match cli.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Activate {
-                    listing_json,
-                    dry_run,
-                    ..
-                } => {
-                    assert_eq!(listing_json.as_deref(), Some("{\"version\":1}"));
-                    assert!(dry_run);
-                }
-                _ => panic!("expected listing activate action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-    }
-
-    #[test]
-    fn parses_listing_publish_and_discover_subcommands() {
-        let publish = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "publish",
-            "--listing-json",
-            "{\"version\":1}",
-            "--secret-key-hex",
-            "abc123",
-            "--relay",
-            "wss://relay.example",
-        ])
-        .expect("cli parse");
-
-        match publish.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Publish {
-                    relay,
-                    secret_key_hex,
-                    ..
-                } => {
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(secret_key_hex, "abc123");
-                }
-                _ => panic!("expected listing publish action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-
-        let discover = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "discover",
-            "--relay",
-            "wss://relay.example",
-            "--limit",
-            "50",
-        ])
-        .expect("cli parse");
-
-        match discover.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Discover { relay, limit, .. } => {
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(limit, 50);
-                }
-                _ => panic!("expected listing discover action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-    }
-
-    #[test]
-    fn parses_listing_buy_coordinator_sign_and_finalize_subcommands() {
-        let buy = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "buy",
-            "--listing-json",
-            "{\"version\":1}",
-            "--expect-inscription",
-            "inscription123",
-            "--expect-ask-sats",
-            "1234",
-        ])
-        .expect("cli parse");
-
-        match buy.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Buy {
-                    listing_json,
-                    expect_inscription,
-                    expect_ask_sats,
-                    ..
-                } => {
-                    assert_eq!(listing_json.as_deref(), Some("{\"version\":1}"));
-                    assert_eq!(expect_inscription.as_deref(), Some("inscription123"));
-                    assert_eq!(expect_ask_sats, Some(1234));
-                }
-                _ => panic!("expected listing buy action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-
-        let coordinator = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "coordinator-sign",
-            "--listing-json",
-            "{\"version\":1}",
-            "--secret-key-hex",
-            "abc123",
-        ])
-        .expect("cli parse");
-        assert!(matches!(
-            coordinator.command,
-            Command::Listing(ListingArgs {
-                action: ListingAction::CoordinatorSign { .. }
-            })
-        ));
-
-        let finalize = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "finalize",
-            "--listing-json",
-            "{\"version\":1}",
-            "--broadcast",
-        ])
-        .expect("cli parse");
-        assert!(matches!(
-            finalize.command,
-            Command::Listing(ListingArgs {
-                action: ListingAction::Finalize {
-                    broadcast: true,
-                    ..
-                }
-            })
-        ));
-
-        let purchase = Cli::try_parse_from([
-            "zinc-cli",
-            "listing",
-            "purchase",
-            "--relay",
-            "wss://relay.example",
-            "--expect-inscription",
-            "inscription123",
-            "--expect-ask-sats",
-            "1234",
-            "--coordinator-secret-key-hex",
-            "def456",
-            "--finalize",
-            "--broadcast",
-        ])
-        .expect("cli parse");
-
-        match purchase.command {
-            Command::Listing(args) => match args.action {
-                ListingAction::Purchase {
-                    relay,
-                    expect_inscription,
-                    expect_ask_sats,
-                    coordinator_secret_key_hex,
-                    finalize,
-                    broadcast,
-                    ..
-                } => {
-                    assert_eq!(relay, vec!["wss://relay.example".to_string()]);
-                    assert_eq!(expect_inscription.as_deref(), Some("inscription123"));
-                    assert_eq!(expect_ask_sats, Some(1234));
-                    assert_eq!(coordinator_secret_key_hex.as_deref(), Some("def456"));
-                    assert!(finalize);
-                    assert!(broadcast);
-                }
-                _ => panic!("expected listing purchase action"),
-            },
-            _ => panic!("expected listing command"),
-        }
-    }
-
-    #[test]
-    fn parses_pulse_ordnet_bind_subcommand() {
-        let cli = Cli::try_parse_from(["zinc-cli", "pulse", "ordnet", "bind"]).expect("cli parse");
-        assert!(matches!(
-            cli.command,
-            Command::Pulse(PulseArgs {
-                action: PulseAction::Ordnet {
-                    action: PulseOrdnetAction::Bind
-                }
-            })
-        ));
-    }
-
-    #[test]
-    fn parses_insight_market_subcommands() {
-        let listings = Cli::try_parse_from([
-            "zinc-cli",
-            "insight",
-            "market",
-            "listings",
-            "--collection-slug",
-            "nodemonkes",
-            "--limit",
-            "10",
-        ])
-        .expect("cli parse");
-        match listings.command {
-            Command::Insight(args) => match args.action {
-                InsightAction::Market {
-                    action:
-                        MarketAction::Listings {
-                            collection_slug,
-                            limit,
-                            ..
-                        },
-                } => {
-                    assert_eq!(collection_slug.as_deref(), Some("nodemonkes"));
-                    assert_eq!(limit, Some(10));
-                }
-                _ => panic!("expected market listings action"),
-            },
-            _ => panic!("expected insight command"),
-        }
-
-        let buy_preflight = Cli::try_parse_from([
-            "zinc-cli",
-            "insight",
-            "market",
-            "buy-preflight",
-            "--collection-slug",
-            "nodemonkes",
-            "--listing-id",
-            "listing123",
-            "--inscription-id",
-            "inscription123",
-            "--expect-price-sats",
-            "100000",
-        ])
-        .expect("cli parse");
-        assert!(matches!(
-            buy_preflight.command,
-            Command::Insight(InsightArgs {
-                action: InsightAction::Market {
-                    action: MarketAction::BuyPreflight { .. }
-                }
-            })
-        ));
-
-        let offer_accept = Cli::try_parse_from([
-            "zinc-cli",
-            "insight",
-            "market",
-            "offer-accept",
-            "--inscription-id",
-            "inscription123",
-            "--offer-id",
-            "offer123",
-            "--submit",
-            "--json",
-            "{}",
-        ])
-        .expect("cli parse");
-        assert!(matches!(
-            offer_accept.command,
-            Command::Insight(InsightArgs {
-                action: InsightAction::Market {
-                    action: MarketAction::OfferAccept { submit: true, .. }
-                }
-            })
-        ));
-    }
-}
-
-#[derive(Parser, Debug, Clone)]
-pub struct InscriptionArgs {
-    #[command(subcommand)]
-    pub action: InscriptionAction,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum InscriptionAction {
-    List,
-}
-
-#[derive(Parser, Debug, Clone)]
-pub struct PulseArgs {
-    #[command(subcommand)]
-    pub action: PulseAction,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum PulseAction {
-    #[command(about = "Login to Pulse Metadata Oracle")]
-    Login {
-        #[arg(index = 1, help = "Legacy Pulse API Token")]
-        legacy_token: Option<String>,
-        #[arg(long = "token", help = "Directly specify token (CI/service accounts)")]
-        token: Option<String>,
-        #[arg(long, help = "Store credentials globally")]
-        global: bool,
-        #[arg(long, help = "Do not automatically open the browser")]
-        no_open: bool,
-    },
-    #[command(about = "Show current authentication status")]
-    Whoami {
-        #[arg(long, help = "Check global credentials")]
-        global: bool,
-    },
-    #[command(about = "Log out from Pulse Metadata Oracle")]
-    Logout {
-        #[arg(long, help = "Log out from global credentials")]
-        global: bool,
-    },
-    #[command(hide = true, about = "ord.net upstream wallet binding")]
-    Ordnet {
-        #[command(subcommand)]
-        action: PulseOrdnetAction,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum PulseOrdnetAction {
-    Bind,
 }

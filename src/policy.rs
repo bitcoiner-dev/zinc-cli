@@ -1,0 +1,580 @@
+//! Spending guardrails policy (`<data_dir>/policy.json` + root-owned `/etc/zinc-cli/policy.json`).
+//!
+//! Guardrails are strictly enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`
+//! BEFORE signing or broadcasting, and can NEVER be bypassed via `--policy-mode warn`.
+
+use crate::config::{NetworkArg, ServiceConfig};
+use crate::error::AppError;
+use crate::paths::data_dir;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use zinc_core::ordinals::shield::AnalysisResult;
+
+pub const SYSTEM_POLICY_PATH: &str = "/etc/zinc-cli/policy.json";
+
+/// Declarative operator/user spending guardrails.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpendingPolicy {
+    /// Maximum external (non-change) satoshis allowed to leave the wallet in one transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sats_per_tx: Option<u64>,
+    /// Maximum total transaction miner fee in satoshis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fee_sats: Option<u64>,
+    /// Maximum fee rate in sat/vB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fee_rate_sat_vb: Option<f64>,
+    /// Whether broadcasting signed transactions is permitted (`false` blocks `psbt broadcast`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_broadcast: Option<bool>,
+    /// Whether transactions touching protected assets (inscriptions, runes, rare sats) are permitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_protected_assets: Option<bool>,
+    /// Allowlist of Bitcoin networks permitted for spending operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_networks: Option<Vec<NetworkArg>>,
+    /// Allowlist of recipient Bitcoin addresses permitted for external outputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_recipients: Option<Vec<String>>,
+}
+
+/// Source descriptor reported by `policy show`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct PolicySourceInfo {
+    /// `"user"` or `"system"`.
+    pub source: String,
+    /// Filesystem path inspected.
+    pub path: String,
+    /// Whether a policy file was loaded from this path.
+    pub loaded: bool,
+    /// Parsed policy from this source when loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SpendingPolicy>,
+}
+
+/// Effective merged policy alongside the individual sources that contributed to it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct LoadedSpendingPolicy {
+    pub effective: SpendingPolicy,
+    pub sources: Vec<PolicySourceInfo>,
+}
+
+/// Runtime transaction facts evaluated against [`SpendingPolicy`].
+pub struct SpendingCheckContext<'a> {
+    pub network: NetworkArg,
+    pub is_broadcast: bool,
+    pub spend_sats: Option<u64>,
+    pub fee_sats: Option<u64>,
+    pub fee_rate_sat_vb: Option<f64>,
+    pub recipients: &'a [String],
+    pub touches_protected_assets: bool,
+}
+
+impl SpendingPolicy {
+    /// Validate numeric/string fields after deserializing a policy file.
+    pub fn validate(&self, source_label: &str) -> Result<(), AppError> {
+        if let Some(rate) = self.max_fee_rate_sat_vb {
+            if !rate.is_finite() || rate < 0.0 {
+                return Err(AppError::Config(format!(
+                    "spending policy ({source_label}) has invalid max_fee_rate_sat_vb: {rate}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge two policies by taking the **strictest** constraint for every field.
+    #[must_use]
+    pub fn merge_strictest(&self, other: &Self) -> Self {
+        let max_sats_per_tx = match (self.max_sats_per_tx, other.max_sats_per_tx) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let max_fee_sats = match (self.max_fee_sats, other.max_fee_sats) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let max_fee_rate_sat_vb = match (self.max_fee_rate_sat_vb, other.max_fee_rate_sat_vb) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let allow_broadcast = match (self.allow_broadcast, other.allow_broadcast) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        };
+        let allow_protected_assets =
+            match (self.allow_protected_assets, other.allow_protected_assets) {
+                (Some(a), Some(b)) => Some(a && b),
+                (a, b) => a.or(b),
+            };
+        let allowed_networks = match (&self.allowed_networks, &other.allowed_networks) {
+            (Some(a), Some(b)) => Some(
+                a.iter()
+                    .copied()
+                    .filter(|net| b.contains(net))
+                    .collect::<Vec<_>>(),
+            ),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let allowed_recipients = match (&self.allowed_recipients, &other.allowed_recipients) {
+            (Some(a), Some(b)) => {
+                let set_b: BTreeSet<&str> = b.iter().map(|s| s.trim()).collect();
+                let mut merged: Vec<String> = a
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| set_b.contains(s.as_str()))
+                    .collect();
+                merged.sort();
+                merged.dedup();
+                Some(merged)
+            }
+            (Some(a), None) => Some(a.iter().map(|s| s.trim().to_string()).collect()),
+            (None, Some(b)) => Some(b.iter().map(|s| s.trim().to_string()).collect()),
+            (None, None) => None,
+        };
+
+        Self {
+            max_sats_per_tx,
+            max_fee_sats,
+            max_fee_rate_sat_vb,
+            allow_broadcast,
+            allow_protected_assets,
+            allowed_networks,
+            allowed_recipients,
+        }
+    }
+
+    /// Returns `true` when at least one constraint is configured.
+    #[must_use]
+    pub fn has_any_constraint(&self) -> bool {
+        self.max_sats_per_tx.is_some()
+            || self.max_fee_sats.is_some()
+            || self.max_fee_rate_sat_vb.is_some()
+            || self.allow_broadcast.is_some()
+            || self.allow_protected_assets.is_some()
+            || self.allowed_networks.is_some()
+            || self.allowed_recipients.is_some()
+    }
+
+    /// Enforce all configured guardrails against `ctx`.
+    /// Never bypassed by `--policy-mode warn`.
+    pub fn enforce(&self, ctx: &SpendingCheckContext<'_>) -> Result<(), AppError> {
+        let mut violations = Vec::new();
+
+        if let Some(allowed) = &self.allowed_networks {
+            if !allowed.contains(&ctx.network) {
+                let allowed_list = if allowed.is_empty() {
+                    "none".to_string()
+                } else {
+                    allowed
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                violations.push(format!(
+                    "network '{}' is not in allowed_networks [{}]",
+                    ctx.network, allowed_list
+                ));
+            }
+        }
+
+        if ctx.is_broadcast && self.allow_broadcast == Some(false) {
+            violations.push("broadcasting is disabled by allow_broadcast=false".to_string());
+        }
+
+        if ctx.touches_protected_assets && self.allow_protected_assets == Some(false) {
+            violations.push(
+                "transaction touches protected assets (inscriptions, runes, or rare sats) which is disabled by allow_protected_assets=false"
+                    .to_string(),
+            );
+        }
+
+        if let (Some(limit), Some(spend)) = (self.max_sats_per_tx, ctx.spend_sats) {
+            if spend > limit {
+                violations.push(format!(
+                    "transaction spend {spend} sats exceeds max_sats_per_tx ({limit} sats)"
+                ));
+            }
+        }
+
+        if let (Some(limit), Some(fee)) = (self.max_fee_sats, ctx.fee_sats) {
+            if fee > limit {
+                violations.push(format!(
+                    "transaction fee {fee} sats exceeds max_fee_sats ({limit} sats)"
+                ));
+            }
+        }
+
+        if let (Some(limit), Some(rate)) = (self.max_fee_rate_sat_vb, ctx.fee_rate_sat_vb) {
+            if rate > limit {
+                violations.push(format!(
+                    "transaction fee rate {rate:.2} sat/vB exceeds max_fee_rate_sat_vb ({limit:.2} sat/vB)"
+                ));
+            }
+        }
+
+        if let Some(allowed_recipients) = &self.allowed_recipients {
+            let allowset: BTreeSet<&str> = allowed_recipients.iter().map(|s| s.trim()).collect();
+            if ctx.recipients.is_empty() {
+                violations.push(
+                    "allowed_recipients is configured but transaction has no identifiable recipient address"
+                        .to_string(),
+                );
+            } else {
+                for recipient in ctx.recipients {
+                    let trimmed = recipient.trim();
+                    if !allowset.contains(trimmed) {
+                        violations.push(format!(
+                            "recipient '{trimmed}' is not in allowed_recipients"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::spending_policy(violations.join("; ")))
+        }
+    }
+}
+
+/// Extract spending facts from a Shield [`AnalysisResult`].
+pub fn extract_analysis_spending_facts(
+    analysis: &AnalysisResult,
+    force_protected_assets: bool,
+) -> (u64, Vec<String>, bool) {
+    let mut external_sats: u64 = 0;
+    let mut recipients = Vec::new();
+    let has_change_flags = analysis.outputs.iter().any(|o| o.is_change);
+
+    for out in &analysis.outputs {
+        if out.is_change {
+            continue;
+        }
+        // OP_RETURN outputs have no decoded address and value 0; don't treat them as missing recipients.
+        if let Some(addr) = &out.address {
+            external_sats = external_sats.saturating_add(out.value);
+            recipients.push(addr.clone());
+        } else if out.value > 0 {
+            external_sats = external_sats.saturating_add(out.value);
+        }
+    }
+
+    // If every output is wallet change (e.g. self-transfer/consolidation), external spend is 0.
+    if has_change_flags && recipients.is_empty() && external_sats == 0 {
+        for out in &analysis.outputs {
+            if let Some(addr) = &out.address {
+                recipients.push(addr.clone());
+            }
+        }
+    }
+
+    let touches_protected_assets = force_protected_assets
+        || !analysis.inscriptions_burned.is_empty()
+        || !analysis.rare_sats_burned.is_empty()
+        || !analysis.inscription_destinations.is_empty()
+        || !analysis.new_inscriptions.is_empty()
+        || analysis.rune_actions.is_some()
+        || analysis
+            .inputs
+            .iter()
+            .any(|i| !i.inscriptions.is_empty() || !i.runes.is_empty() || !i.rare_sats.is_empty());
+
+    (external_sats, recipients, touches_protected_assets)
+}
+
+/// Enforce the effective spending policy for a Shield-analyzed PSBT.
+pub fn enforce_policy_for_analysis(
+    config: &ServiceConfig<'_>,
+    network: NetworkArg,
+    analysis: &AnalysisResult,
+    is_broadcast: bool,
+    fallback_fee_rate: Option<f64>,
+    force_protected_assets: bool,
+) -> Result<(), AppError> {
+    let loaded = load_effective_policy(config)?;
+    if !loaded.effective.has_any_constraint() {
+        return Ok(());
+    }
+    let (spend_sats, recipients, touches_protected_assets) =
+        extract_analysis_spending_facts(analysis, force_protected_assets);
+    let ctx = SpendingCheckContext {
+        network,
+        is_broadcast,
+        spend_sats: Some(spend_sats),
+        fee_sats: Some(analysis.fee_sats),
+        fee_rate_sat_vb: analysis.fee_rate_sat_vb.or(fallback_fee_rate),
+        recipients: &recipients,
+        touches_protected_assets,
+    };
+    loaded.effective.enforce(&ctx)
+}
+
+/// Path to the user-level spending policy file (`<data_dir>/policy.json`).
+#[must_use]
+pub fn user_policy_path(config: &ServiceConfig<'_>) -> PathBuf {
+    data_dir(config).join("policy.json")
+}
+
+/// Load and merge `<data_dir>/policy.json` and (on Unix) root-owned `/etc/zinc-cli/policy.json`.
+pub fn load_effective_policy(config: &ServiceConfig<'_>) -> Result<LoadedSpendingPolicy, AppError> {
+    let user_path = user_policy_path(config);
+    load_effective_policy_with_paths(&user_path, Path::new(SYSTEM_POLICY_PATH), true)
+}
+
+fn read_policy_file(path: &Path, label: &str) -> Result<SpendingPolicy, AppError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        AppError::Config(format!(
+            "failed to read {label} spending policy {}: {e}",
+            path.display()
+        ))
+    })?;
+    let policy: SpendingPolicy = serde_json::from_str(&raw).map_err(|e| {
+        AppError::Config(format!(
+            "failed to parse {label} spending policy {}: {e}",
+            path.display()
+        ))
+    })?;
+    policy.validate(label)?;
+    Ok(policy)
+}
+
+fn is_trusted_system_policy_file(path: &Path, check_root_owner: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        // Must not be group-writable or world-writable.
+        if mode & 0o022 != 0 {
+            return false;
+        }
+        if check_root_owner && meta.uid() != 0 {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, check_root_owner);
+        false
+    }
+}
+
+pub(crate) fn load_effective_policy_with_paths(
+    user_path: &Path,
+    system_path: &Path,
+    check_root_owner: bool,
+) -> Result<LoadedSpendingPolicy, AppError> {
+    let mut effective = SpendingPolicy::default();
+    let mut sources = Vec::new();
+
+    if user_path.exists() {
+        let user_policy = read_policy_file(user_path, "user")?;
+        effective = effective.merge_strictest(&user_policy);
+        sources.push(PolicySourceInfo {
+            source: "user".to_string(),
+            path: user_path.display().to_string(),
+            loaded: true,
+            policy: Some(user_policy),
+        });
+    } else {
+        sources.push(PolicySourceInfo {
+            source: "user".to_string(),
+            path: user_path.display().to_string(),
+            loaded: false,
+            policy: None,
+        });
+    }
+
+    if is_trusted_system_policy_file(system_path, check_root_owner) {
+        let sys_policy = read_policy_file(system_path, "system")?;
+        effective = effective.merge_strictest(&sys_policy);
+        sources.push(PolicySourceInfo {
+            source: "system".to_string(),
+            path: system_path.display().to_string(),
+            loaded: true,
+            policy: Some(sys_policy),
+        });
+    } else {
+        sources.push(PolicySourceInfo {
+            source: "system".to_string(),
+            path: system_path.display().to_string(),
+            loaded: false,
+            policy: None,
+        });
+    }
+
+    Ok(LoadedSpendingPolicy { effective, sources })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_strictest_picks_tightest_bounds_and_intersections() {
+        let user = SpendingPolicy {
+            max_sats_per_tx: Some(100_000),
+            max_fee_sats: Some(5_000),
+            max_fee_rate_sat_vb: Some(50.0),
+            allow_broadcast: Some(true),
+            allow_protected_assets: Some(true),
+            allowed_networks: Some(vec![NetworkArg::Bitcoin, NetworkArg::Signet]),
+            allowed_recipients: Some(vec!["bc1qa".to_string(), "bc1qb".to_string()]),
+        };
+        let system = SpendingPolicy {
+            max_sats_per_tx: Some(25_000),
+            max_fee_sats: Some(10_000),
+            max_fee_rate_sat_vb: Some(20.0),
+            allow_broadcast: Some(false),
+            allow_protected_assets: None,
+            allowed_networks: Some(vec![NetworkArg::Signet, NetworkArg::Regtest]),
+            allowed_recipients: Some(vec!["bc1qb".to_string(), "bc1qc".to_string()]),
+        };
+
+        let merged = user.merge_strictest(&system);
+        assert_eq!(merged.max_sats_per_tx, Some(25_000));
+        assert_eq!(merged.max_fee_sats, Some(5_000));
+        assert_eq!(merged.max_fee_rate_sat_vb, Some(20.0));
+        assert_eq!(merged.allow_broadcast, Some(false));
+        assert_eq!(merged.allow_protected_assets, Some(true));
+        assert_eq!(merged.allowed_networks, Some(vec![NetworkArg::Signet]));
+        assert_eq!(merged.allowed_recipients, Some(vec!["bc1qb".to_string()]));
+    }
+
+    #[test]
+    fn enforce_blocks_with_spending_policy_blocked_code_and_hint() {
+        let policy = SpendingPolicy {
+            max_sats_per_tx: Some(10_000),
+            max_fee_sats: Some(500),
+            max_fee_rate_sat_vb: Some(10.0),
+            allow_broadcast: Some(false),
+            allow_protected_assets: Some(false),
+            allowed_networks: Some(vec![NetworkArg::Signet]),
+            allowed_recipients: Some(vec!["tb1qallowed".to_string()]),
+        };
+
+        let recipients = vec!["tb1qother".to_string()];
+        let ctx = SpendingCheckContext {
+            network: NetworkArg::Bitcoin,
+            is_broadcast: true,
+            spend_sats: Some(50_000),
+            fee_sats: Some(2_000),
+            fee_rate_sat_vb: Some(25.0),
+            recipients: &recipients,
+            touches_protected_assets: true,
+        };
+
+        let err = policy.enforce(&ctx).expect_err("all constraints violated");
+        assert!(matches!(err, AppError::Policy(_)));
+        assert_eq!(err.exit_code(), 14);
+        assert_eq!(err.code(), "spending_policy_blocked");
+        assert!(err
+            .hint()
+            .as_deref()
+            .is_some_and(|h| h.contains("policy show")));
+        let msg = err.to_string();
+        assert!(msg.contains("allowed_networks"));
+        assert!(msg.contains("allow_broadcast=false"));
+        assert!(msg.contains("allow_protected_assets=false"));
+        assert!(msg.contains("max_sats_per_tx"));
+        assert!(msg.contains("max_fee_sats"));
+        assert!(msg.contains("max_fee_rate_sat_vb"));
+        assert!(msg.contains("allowed_recipients"));
+    }
+
+    #[test]
+    fn enforce_passes_when_within_all_bounds() {
+        let policy = SpendingPolicy {
+            max_sats_per_tx: Some(10_000),
+            max_fee_sats: Some(1_000),
+            max_fee_rate_sat_vb: Some(10.0),
+            allow_broadcast: Some(true),
+            allow_protected_assets: Some(false),
+            allowed_networks: Some(vec![NetworkArg::Signet]),
+            allowed_recipients: Some(vec!["tb1qallowed".to_string()]),
+        };
+        let recipients = vec!["tb1qallowed".to_string()];
+        let ctx = SpendingCheckContext {
+            network: NetworkArg::Signet,
+            is_broadcast: true,
+            spend_sats: Some(5_000),
+            fee_sats: Some(300),
+            fee_rate_sat_vb: Some(2.5),
+            recipients: &recipients,
+            touches_protected_assets: false,
+        };
+        policy.enforce(&ctx).expect("within all guardrails");
+    }
+
+    #[test]
+    fn load_effective_policy_merges_user_and_system_files() {
+        let dir = std::env::temp_dir().join(format!("zinc-cli-pol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let user_path = dir.join("user-policy.json");
+        let sys_path = dir.join("sys-policy.json");
+        fs::write(
+            &user_path,
+            r#"{"max_sats_per_tx": 100000, "allow_broadcast": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            &sys_path,
+            r#"{"max_sats_per_tx": 50000, "allow_broadcast": false}"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sys_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let loaded = load_effective_policy_with_paths(&user_path, &sys_path, false).unwrap();
+        assert_eq!(loaded.effective.max_sats_per_tx, Some(50_000));
+        assert_eq!(loaded.effective.allow_broadcast, Some(false));
+        assert!(loaded
+            .sources
+            .iter()
+            .any(|s| s.source == "user" && s.loaded));
+        #[cfg(unix)]
+        assert!(loaded
+            .sources
+            .iter()
+            .any(|s| s.source == "system" && s.loaded));
+
+        // Group/world-writable system file must be ignored on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sys_path, fs::Permissions::from_mode(0o666)).unwrap();
+            let loaded_untrusted =
+                load_effective_policy_with_paths(&user_path, &sys_path, false).unwrap();
+            assert_eq!(loaded_untrusted.effective.max_sats_per_tx, Some(100_000));
+            assert_eq!(loaded_untrusted.effective.allow_broadcast, Some(true));
+            assert!(loaded_untrusted
+                .sources
+                .iter()
+                .any(|s| s.source == "system" && !s.loaded));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

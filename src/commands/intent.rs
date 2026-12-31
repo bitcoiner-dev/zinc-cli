@@ -2,7 +2,8 @@
 use crate::cli::{Cli, IntentAction, IntentArgs, IntentPairAction, IntentPairArgs};
 use crate::error::AppError;
 use crate::output::{CommandOutput, IntentPairLinkEntry};
-use crate::wallet_password;
+use crate::service_config;
+use crate::vault_v3::{seal_secret_v3, unseal_secret_v3, VaultKeyEnvelope};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -18,11 +19,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use zinc_core::{
     build_pairing_transport_event, build_signed_pairing_complete_receipt,
     decode_pairing_ack_envelope_event_with_secret,
-    decode_signed_sign_intent_receipt_event_with_secret, decrypt_secret_internal,
-    encrypt_secret_internal, generate_secret_key_hex, pairing_tag_hash_hex,
-    pubkey_hex_from_secret_key, verify_pairing_approval, BuildBuyerOfferIntentV1,
-    CapabilityPolicyV1, NostrTransportEventV1, PairingAckDecisionV1, PairingAckV1,
-    PairingLinkApprovalV1, PairingRequestV1, SignIntentActionV1, SignIntentPayloadV1,
+    decode_signed_sign_intent_receipt_event_with_secret, generate_secret_key_hex,
+    pairing_tag_hash_hex, pubkey_hex_from_secret_key, verify_pairing_approval,
+    BuildBuyerOfferIntentV1, CapabilityPolicyV1, NostrTransportEventV1, PairingAckDecisionV1,
+    PairingAckV1, PairingLinkApprovalV1, PairingRequestV1, SignIntentActionV1, SignIntentPayloadV1,
     SignIntentReceiptStatusV1, SignIntentReceiptV1, SignIntentV1, SignedPairingAckV1,
     SignedPairingCompleteReceiptV1, SignedPairingRequestV1, SignedSignIntentReceiptV1,
     SignedSignIntentV1, NOSTR_PAIRING_ACK_TYPE_TAG_VALUE,
@@ -144,6 +144,8 @@ struct IntentAgentKeyStoreV1 {
     schema_version: String,
     agent_pubkey_hex: String,
     encrypted_agent_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_key: Option<VaultKeyEnvelope>,
     created_at_unix: i64,
     updated_at_unix: i64,
 }
@@ -1542,10 +1544,14 @@ fn resolve_agent_secret_key_hex(
     }
 
     let store_path = intent_agent_key_store_path(cli)?;
+    let svc = service_config(cli);
     if let Some(store) = load_agent_key_store(&store_path)? {
-        let password = wallet_password(cli)?;
-        let decrypted = decrypt_secret_internal(&store.encrypted_agent_secret, &password)
-            .map_err(map_secret_decrypt_error)?;
+        let decrypted = unseal_secret_v3(
+            &store.encrypted_agent_secret,
+            store.vault_key.as_ref(),
+            &svc,
+        )
+        .map_err(map_secret_decrypt_error)?;
         let secret_key_hex = decrypted.trim();
         if secret_key_hex.is_empty() {
             return Err(AppError::Config(
@@ -1569,20 +1575,19 @@ fn resolve_agent_secret_key_hex(
         ));
     }
 
-    let password = wallet_password(cli)?;
     let generated_secret = generate_secret_key_hex().map_err(map_intent_error)?;
     let generated_pubkey =
         pubkey_hex_from_secret_key(&generated_secret).map_err(map_intent_error)?;
     ensure_agent_pubkey_matches_expected(&generated_pubkey, expected_agent_pubkey_hex)?;
 
-    let encrypted_agent_secret =
-        encrypt_secret_internal(&generated_secret, &password).map_err(map_intent_error)?;
+    let (encrypted_agent_secret, vault_key) = seal_secret_v3(&generated_secret, &svc)?;
     let now_unix = i64::try_from(current_unix())
         .map_err(|_| AppError::Internal("current time is out of range".to_string()))?;
     let key_store = IntentAgentKeyStoreV1 {
         schema_version: INTENT_AGENT_KEY_STORE_SCHEMA_VERSION.to_string(),
         agent_pubkey_hex: generated_pubkey,
         encrypted_agent_secret,
+        vault_key: Some(vault_key),
         created_at_unix: now_unix,
         updated_at_unix: now_unix,
     };
@@ -1606,16 +1611,14 @@ fn ensure_agent_pubkey_matches_expected(
     )))
 }
 
-fn map_secret_decrypt_error<E: ToString>(err: E) -> AppError {
-    let message = err.to_string();
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("decryption failed") || lower.contains("wrong password") {
-        return AppError::Auth(
-            "failed to decrypt intent agent key (wrong password, stale key store after password change, or corrupted key store); if this persists, back up and remove ~/.zinc-cli/profiles/<profile>.intent-agent-key.json then run `pair start` again"
+fn map_secret_decrypt_error(err: AppError) -> AppError {
+    match err {
+        AppError::Auth(_) => AppError::Auth(
+            "failed to decrypt intent agent key (wrong password/key, stale key store after credential change, or corrupted key store); if this persists, back up and remove ~/.zinc-cli/profiles/<profile>.intent-agent-key.json then run `pair start` again"
                 .to_string(),
-        );
+        ),
+        other => AppError::Config(format!("failed to decrypt intent agent key: {other}")),
     }
-    AppError::Config(format!("failed to decrypt intent agent key: {message}"))
 }
 
 fn intent_agent_key_store_path(cli: &Cli) -> Result<PathBuf, AppError> {
@@ -2220,20 +2223,18 @@ fn publish_pairing_complete_receipt_best_effort(
         Err(_) => return false,
     };
 
-    let receipt_json = match serde_json::to_string(&signed_receipt) {
-        Ok(content) => content,
-        Err(_) => return false,
+    let Ok(receipt_json) = serde_json::to_string(&signed_receipt) else {
+        return false;
     };
-    let event = match build_pairing_transport_event(
+    let Ok(event) = build_pairing_transport_event(
         &receipt_json,
         NOSTR_PAIRING_COMPLETE_RECEIPT_TYPE_TAG_VALUE,
         &signed_receipt.receipt.pairing_id,
         &signed_receipt.receipt.wallet_pubkey_hex,
         created_at_unix,
         agent_secret_key_hex,
-    ) {
-        Ok(event) => event,
-        Err(_) => return false,
+    ) else {
+        return false;
     };
 
     run_async_with_runtime(publish_transport_event_multi(
@@ -3306,11 +3307,11 @@ mod tests {
             _ => panic!("expected status update output"),
         }
 
-        let err =
-            match run_pair_set_status(&cli, &pairing_id, LINK_STATUS_ACTIVE, Some(1_710_000_060)) {
-                Ok(_) => panic!("revoked cannot resume"),
-                Err(err) => err,
-            };
+        let Err(err) =
+            run_pair_set_status(&cli, &pairing_id, LINK_STATUS_ACTIVE, Some(1_710_000_060))
+        else {
+            panic!("revoked cannot resume")
+        };
         assert!(matches!(err, AppError::Invalid(_)));
     }
 

@@ -1,5 +1,9 @@
 use miette::Diagnostic;
+use serde::Serialize;
 use thiserror::Error;
+use zinc_core::{
+    BackendDependencyV1, BackendFailureCategoryV1, BackendFailureV1, BackendOperationV1,
+};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum AppError {
@@ -13,7 +17,7 @@ pub enum AppError {
     #[error("Configuration error: {0}")]
     #[diagnostic(
         code(zinc::config_error),
-        help("Ensure your config file exists and is valid. Run 'zinc setup' to reconfigure.")
+        help("Ensure your config file exists and is valid. Run 'zinc-cli setup' to reconfigure.")
     )]
     Config(String),
 
@@ -37,6 +41,13 @@ pub enum AppError {
     #[diagnostic(code(zinc::network_error))]
     Network(String),
 
+    #[error("{message}")]
+    #[diagnostic(code(zinc::backend_error))]
+    Backend {
+        message: String,
+        failure: BackendFailureV1,
+    },
+
     #[error("Insufficient funds: {0}")]
     #[diagnostic(code(zinc::insufficient_funds))]
     InsufficientFunds(String),
@@ -53,7 +64,30 @@ pub enum AppError {
     Capability(String),
 }
 
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ErrorEnvelope {
+    pub exit_code: i32,
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub code: String,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub message: String,
+}
+
 impl AppError {
+    pub fn from_backend_failure(failure: BackendFailureV1) -> Self {
+        let message = format_backend_failure(&failure);
+        Self::Backend { message, failure }
+    }
+
+    pub fn spending_policy(reason: impl Into<String>) -> Self {
+        Self::Policy(format!("spending policy blocked: {}", reason.into()))
+    }
+
     pub fn tag(&self) -> &str {
         match self {
             Self::Invalid(_) => "invalid",
@@ -61,6 +95,18 @@ impl AppError {
             Self::NotFound(_) => "not_found",
             Self::Auth(_) => "auth",
             Self::Network(_) => "network",
+            Self::Backend { failure, .. } => match failure.category {
+                BackendFailureCategoryV1::WrongNetwork => "config",
+                BackendFailureCategoryV1::ProtocolRejected | BackendFailureCategoryV1::Conflict => {
+                    "invalid"
+                }
+                BackendFailureCategoryV1::Offline
+                | BackendFailureCategoryV1::Timeout
+                | BackendFailureCategoryV1::RateLimited
+                | BackendFailureCategoryV1::Unavailable
+                | BackendFailureCategoryV1::InvalidResponse
+                | BackendFailureCategoryV1::Unknown => "network",
+            },
             Self::InsufficientFunds(_) => "insufficient_funds",
             Self::Policy(_) => "policy",
             Self::Capability(_) => "capability",
@@ -75,12 +121,272 @@ impl AppError {
             Self::NotFound(_) => 15,
             Self::Auth(_) => 11,
             Self::Network(_) => 12,
+            Self::Backend { failure, .. } => match failure.category {
+                BackendFailureCategoryV1::WrongNetwork => 10,
+                BackendFailureCategoryV1::ProtocolRejected | BackendFailureCategoryV1::Conflict => {
+                    2
+                }
+                BackendFailureCategoryV1::Offline
+                | BackendFailureCategoryV1::Timeout
+                | BackendFailureCategoryV1::RateLimited
+                | BackendFailureCategoryV1::Unavailable
+                | BackendFailureCategoryV1::InvalidResponse
+                | BackendFailureCategoryV1::Unknown => 12,
+            },
             Self::InsufficientFunds(_) => 13,
             Self::Policy(_) => 14,
             Self::Capability(_) => 16,
             Self::Internal(_) => 1,
         }
     }
+
+    pub fn code(&self) -> String {
+        match self {
+            Self::Invalid(_) => "invalid_input".to_string(),
+            Self::Config(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("legacy vault") || lower.contains("wallet migrate") {
+                    "vault_migration_required".to_string()
+                } else if lower.contains("locked by another instance") {
+                    "profile_locked".to_string()
+                } else if lower.contains("conflicts with existing profile") {
+                    "profile_network_mismatch".to_string()
+                } else {
+                    "config_error".to_string()
+                }
+            }
+            Self::Io(_) => "io_error".to_string(),
+            Self::NotFound(_) => "not_found".to_string(),
+            Self::Auth(_) => "auth_failed".to_string(),
+            Self::Network(msg) => {
+                if msg.to_ascii_lowercase().contains("timed out") {
+                    "network_timeout".to_string()
+                } else {
+                    "network_error".to_string()
+                }
+            }
+            Self::Backend { failure, .. } => {
+                let dep = match failure.dependency {
+                    BackendDependencyV1::Esplora => "esplora",
+                    BackendDependencyV1::Electrum => "electrum",
+                    BackendDependencyV1::Ord => "ord",
+                };
+                if let Some(upstream) = failure.upstream_code.as_deref() {
+                    let sanitized: String = upstream
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    if !sanitized.is_empty() {
+                        return format!("{dep}_{sanitized}");
+                    }
+                }
+                let cat = match failure.category {
+                    BackendFailureCategoryV1::Offline => "offline",
+                    BackendFailureCategoryV1::Timeout => "timeout",
+                    BackendFailureCategoryV1::RateLimited => "rate_limited",
+                    BackendFailureCategoryV1::Unavailable => "unavailable",
+                    BackendFailureCategoryV1::InvalidResponse => "invalid_response",
+                    BackendFailureCategoryV1::WrongNetwork => "wrong_network",
+                    BackendFailureCategoryV1::ProtocolRejected => "protocol_rejected",
+                    BackendFailureCategoryV1::Conflict => "conflict",
+                    BackendFailureCategoryV1::Unknown => "unknown",
+                };
+                format!("{dep}_{cat}")
+            }
+            Self::InsufficientFunds(_) => "insufficient_funds".to_string(),
+            Self::Policy(msg) => {
+                if msg.to_ascii_lowercase().contains("spending policy") {
+                    "spending_policy_blocked".to_string()
+                } else {
+                    "policy_blocked".to_string()
+                }
+            }
+            Self::Capability(_) => "capability_missing".to_string(),
+            Self::Internal(_) => "internal_error".to_string(),
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Network(_) => true,
+            Self::Config(msg) => msg
+                .to_ascii_lowercase()
+                .contains("locked by another instance"),
+            Self::Backend { failure, .. } => {
+                if failure.operation == BackendOperationV1::Broadcast {
+                    // Broadcast has already been reconciled in zinc-core; only rate-limit or
+                    // pre-submit offline/unavailable conditions are safe to retry by caller.
+                    matches!(
+                        failure.category,
+                        BackendFailureCategoryV1::RateLimited
+                            | BackendFailureCategoryV1::Offline
+                            | BackendFailureCategoryV1::Unavailable
+                    )
+                } else {
+                    failure.is_scan_retryable()
+                }
+            }
+            Self::Invalid(_)
+            | Self::Io(_)
+            | Self::NotFound(_)
+            | Self::Auth(_)
+            | Self::InsufficientFunds(_)
+            | Self::Policy(_)
+            | Self::Capability(_)
+            | Self::Internal(_) => false,
+        }
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Backend { failure, .. } => failure.retry_after_ms.map(|ms| ms.div_ceil(1_000)),
+            _ => None,
+        }
+    }
+
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::Config(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("legacy vault") || lower.contains("wallet migrate") {
+                    Some(
+                        "Run 'zinc-cli wallet migrate' to upgrade this legacy v1/v2 profile to vault v3."
+                            .to_string(),
+                    )
+                } else if lower.contains("locked by another instance") {
+                    Some(
+                        "Another zinc-cli process holds the profile lock. Wait for it to finish and retry."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            Self::Auth(_) => Some(
+                "Check your wallet password (ZINC_WALLET_PASSWORD / --password-env / --password-stdin) or vault key (--vault-key-env / --vault-key-file)."
+                    .to_string(),
+            ),
+            Self::Capability(_) => Some(
+                "This command requires a Seed profile; the active profile is Watch-only."
+                    .to_string(),
+            ),
+            Self::InsufficientFunds(_) => Some(
+                "Check 'zinc-cli balance' (spendable excludes inscribed/protected UTXOs) and ensure confirmed funds cover amount plus fee."
+                    .to_string(),
+            ),
+            Self::Policy(msg) => {
+                if msg.to_ascii_lowercase().contains("spending policy") {
+                    Some(
+                        "Review active spending guardrails with 'zinc-cli policy show'. Spending policy limits cannot be bypassed with '--policy-mode warn'."
+                            .to_string(),
+                    )
+                } else {
+                    Some(
+                        "Inspect the transaction with 'zinc-cli psbt analyze' before retrying. Override strict mode with '--policy-mode warn' only if you have verified asset safety."
+                            .to_string(),
+                    )
+                }
+            }
+            Self::Backend { failure, .. } => {
+                if failure.upstream_code.as_deref() == Some("index_lag") {
+                    Some(
+                        "Ord indexer is lagging behind the Bitcoin chain tip; wait briefly and retry."
+                            .to_string(),
+                    )
+                } else if failure.upstream_code.as_deref() == Some("mempool_fee") {
+                    Some(
+                        "Transaction fee rate is below mempool minimum; rebuild the PSBT with a higher --fee-rate."
+                            .to_string(),
+                    )
+                } else {
+                    match failure.category {
+                        BackendFailureCategoryV1::RateLimited => Some(
+                            "Upstream endpoint rate limited this request; respect retry_after_secs before retrying."
+                                .to_string(),
+                        ),
+                        BackendFailureCategoryV1::WrongNetwork => Some(
+                            "The configured Esplora/Ord endpoint serves a different Bitcoin network than this profile."
+                                .to_string(),
+                        ),
+                        BackendFailureCategoryV1::Conflict => Some(
+                            "Transaction conflicts with mempool or spends already-spent inputs; resync and rebuild the PSBT."
+                                .to_string(),
+                        ),
+                        BackendFailureCategoryV1::Offline | BackendFailureCategoryV1::Timeout => {
+                            Some(
+                                "Verify network connectivity and endpoint URLs with 'zinc-cli doctor'."
+                                    .to_string(),
+                            )
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn to_envelope(&self, message_override: Option<String>) -> ErrorEnvelope {
+        ErrorEnvelope {
+            exit_code: self.exit_code(),
+            error_type: self.tag().to_string(),
+            code: self.code(),
+            retryable: self.retryable(),
+            retry_after_secs: self.retry_after_secs(),
+            hint: self.hint(),
+            message: message_override.unwrap_or_else(|| self.to_string()),
+        }
+    }
+}
+
+fn format_backend_failure(failure: &BackendFailureV1) -> String {
+    let dep = match failure.dependency {
+        BackendDependencyV1::Esplora => "Esplora",
+        BackendDependencyV1::Electrum => "Electrum",
+        BackendDependencyV1::Ord => "Ord",
+    };
+    let op = match failure.operation {
+        BackendOperationV1::Connect => "connect",
+        BackendOperationV1::Sync => "sync",
+        BackendOperationV1::Broadcast => "broadcast",
+        BackendOperationV1::TransactionLookup => "transaction lookup",
+        BackendOperationV1::AddressAssets => "address assets",
+        BackendOperationV1::InscriptionDetails => "inscription details",
+        BackendOperationV1::InscriptionContent => "inscription content",
+        BackendOperationV1::RuneInfo => "rune info",
+        BackendOperationV1::Outputs => "outputs",
+        BackendOperationV1::BlockHeight => "block height",
+        BackendOperationV1::Offers => "offers",
+    };
+    let cat = match failure.category {
+        BackendFailureCategoryV1::Offline => "offline",
+        BackendFailureCategoryV1::Timeout => "timeout",
+        BackendFailureCategoryV1::RateLimited => "rate limited",
+        BackendFailureCategoryV1::Unavailable => "unavailable",
+        BackendFailureCategoryV1::InvalidResponse => "invalid response",
+        BackendFailureCategoryV1::WrongNetwork => "wrong network",
+        BackendFailureCategoryV1::ProtocolRejected => "protocol rejected",
+        BackendFailureCategoryV1::Conflict => "transaction conflict",
+        BackendFailureCategoryV1::Unknown => "unknown backend failure",
+    };
+    use std::fmt::Write as _;
+    let mut msg = format!("{dep} {op} failed: {cat}");
+    if let Some(status) = failure.upstream_status {
+        let _ = write!(msg, " (HTTP {status})");
+    }
+    if let Some(code) = failure.upstream_code.as_deref() {
+        let _ = write!(msg, " [{code}]");
+    }
+    if let Some(ms) = failure.retry_after_ms {
+        let _ = write!(msg, "; retry after {}s", ms.div_ceil(1_000));
+    }
+    msg
 }
 
 impl From<std::io::Error> for AppError {
@@ -98,6 +404,9 @@ impl From<String> for AppError {
 #[cfg(test)]
 mod tests {
     use super::AppError;
+    use zinc_core::{
+        BackendDependencyV1, BackendFailureCategoryV1, BackendFailureV1, BackendOperationV1,
+    };
 
     fn all_variants() -> Vec<AppError> {
         vec![
@@ -108,6 +417,11 @@ mod tests {
             AppError::NotFound("x".into()),
             AppError::Auth("x".into()),
             AppError::Network("x".into()),
+            AppError::from_backend_failure(BackendFailureV1::new(
+                BackendDependencyV1::Esplora,
+                BackendOperationV1::Sync,
+                BackendFailureCategoryV1::Unavailable,
+            )),
             AppError::InsufficientFunds("x".into()),
             AppError::Policy("x".into()),
             AppError::Capability("x".into()),
@@ -146,10 +460,55 @@ mod tests {
     }
 
     #[test]
+    fn backend_failure_maps_codes_retryable_and_retry_after() {
+        let rate_limited = AppError::from_backend_failure(
+            BackendFailureV1::new(
+                BackendDependencyV1::Ord,
+                BackendOperationV1::Outputs,
+                BackendFailureCategoryV1::RateLimited,
+            )
+            .with_status(429)
+            .with_retry_after_ms(Some(12_500)),
+        );
+        assert_eq!(rate_limited.tag(), "network");
+        assert_eq!(rate_limited.exit_code(), 12);
+        assert_eq!(rate_limited.code(), "ord_rate_limited");
+        assert!(rate_limited.retryable());
+        assert_eq!(rate_limited.retry_after_secs(), Some(13));
+        assert!(rate_limited.hint().is_some());
+
+        let conflict = AppError::from_backend_failure(
+            BackendFailureV1::new(
+                BackendDependencyV1::Esplora,
+                BackendOperationV1::Broadcast,
+                BackendFailureCategoryV1::Conflict,
+            )
+            .with_status(400),
+        );
+        assert_eq!(conflict.tag(), "invalid");
+        assert_eq!(conflict.exit_code(), 2);
+        assert_eq!(conflict.code(), "esplora_conflict");
+        assert!(!conflict.retryable());
+
+        let index_lag = AppError::from_backend_failure(
+            BackendFailureV1::new(
+                BackendDependencyV1::Ord,
+                BackendOperationV1::BlockHeight,
+                BackendFailureCategoryV1::Unavailable,
+            )
+            .with_upstream_code("index_lag"),
+        );
+        assert_eq!(index_lag.code(), "ord_index_lag");
+        assert!(index_lag.retryable());
+        assert!(index_lag.hint().unwrap().contains("lagging"));
+    }
+
+    #[test]
     fn exit_codes_are_nonzero_and_tags_are_stable() {
         for err in all_variants() {
             assert_ne!(err.exit_code(), 0, "exit code must be non-zero");
             assert!(!err.tag().is_empty(), "tag must be non-empty");
+            assert!(!err.code().is_empty(), "code must be non-empty");
         }
     }
 

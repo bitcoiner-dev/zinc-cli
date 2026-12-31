@@ -1,8 +1,9 @@
 use crate::error::AppError;
-use crate::paths::write_bytes_atomic;
+use crate::paths::{validate_profile_name, write_bytes_atomic};
 use crate::utils::{
     parse_bool_value, parse_network, parse_payment_address_type, parse_scheme, unknown_with_hint,
 };
+use crate::vault_v3::VaultKeyEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -10,9 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zinc_core::{AddressScheme, Network, PaymentAddressType};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const PROFILE_VERSION: u32 = 3;
+pub const SCAN_POLICY_VERSION_MAIN_ONLY: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-#[derive(Default)]
 pub struct PersistedConfig {
     pub profile: Option<String>,
     pub data_dir: Option<String>,
@@ -22,18 +25,7 @@ pub struct PersistedConfig {
     pub payment_address_type: Option<String>,
     pub esplora_url: Option<String>,
     pub ord_url: Option<String>,
-    pub pulse_url: Option<String>,
-    pub pulse_api_token: Option<String>,
-    pub pulse_session: Option<PulseSession>,
     pub ascii: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct PulseSession {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub expires_at_unix: u64,
-    pub metadata: Option<serde_json::Value>,
 }
 
 pub(crate) fn persisted_config_path() -> PathBuf {
@@ -71,8 +63,6 @@ pub enum ConfigField {
     PaymentAddressType,
     EsploraUrl,
     OrdUrl,
-    PulseUrl,
-    PulseApiToken,
     Ascii,
 }
 
@@ -85,8 +75,6 @@ pub const CONFIG_KEYS: &[&str] = &[
     "payment-address-type",
     "esplora-url",
     "ord-url",
-    "pulse-url",
-    "pulse-api-token",
     "ascii",
 ];
 
@@ -101,8 +89,6 @@ impl ConfigField {
             Self::PaymentAddressType => "payment-address-type",
             Self::EsploraUrl => "esplora-url",
             Self::OrdUrl => "ord-url",
-            Self::PulseUrl => "pulse-url",
-            Self::PulseApiToken => "pulse-api-token",
             Self::Ascii => "ascii",
         }
     }
@@ -117,8 +103,6 @@ impl ConfigField {
             "payment-address-type" | "payment_address_type" => Ok(Self::PaymentAddressType),
             "esplora-url" | "esplora_url" => Ok(Self::EsploraUrl),
             "ord-url" | "ord_url" => Ok(Self::OrdUrl),
-            "pulse-url" | "pulse_url" => Ok(Self::PulseUrl),
-            "pulse-api-token" | "pulse_api_token" => Ok(Self::PulseApiToken),
             "ascii" => Ok(Self::Ascii),
             other => Err(AppError::Invalid(unknown_with_hint(
                 "config key",
@@ -144,6 +128,7 @@ pub(crate) fn set_config_field(
 
     match key {
         ConfigField::Profile => {
+            validate_profile_name(value)?;
             config.profile = Some(value.to_string());
             Ok(Value::String(value.to_string()))
         }
@@ -181,14 +166,6 @@ pub(crate) fn set_config_field(
             config.ord_url = Some(value.to_string());
             Ok(Value::String(value.to_string()))
         }
-        ConfigField::PulseUrl => {
-            config.pulse_url = Some(value.to_string());
-            Ok(Value::String(value.to_string()))
-        }
-        ConfigField::PulseApiToken => {
-            config.pulse_api_token = Some(value.to_string());
-            Ok(Value::String(value.to_string()))
-        }
         ConfigField::Ascii => {
             let parsed = parse_bool_value(value, "config ascii").map_err(AppError::Invalid)?;
             config.ascii = Some(parsed);
@@ -207,8 +184,6 @@ pub(crate) fn unset_config_field(config: &mut PersistedConfig, key: ConfigField)
         ConfigField::PaymentAddressType => config.payment_address_type.take().is_some(),
         ConfigField::EsploraUrl => config.esplora_url.take().is_some(),
         ConfigField::OrdUrl => config.ord_url.take().is_some(),
-        ConfigField::PulseUrl => config.pulse_url.take().is_some(),
-        ConfigField::PulseApiToken => config.pulse_api_token.take().is_some(),
         ConfigField::Ascii => config.ascii.take().is_some(),
     }
 }
@@ -221,6 +196,8 @@ pub struct ServiceConfig<'a> {
     pub password_env: &'a str,
     pub password_stdin: bool,
     pub password_override: Option<&'a str>,
+    pub vault_key_env: Option<&'a str>,
+    pub vault_key_file: Option<&'a Path>,
     pub agent: bool,
     pub network_override: Option<&'a str>,
     pub explicit_network: bool,
@@ -228,12 +205,10 @@ pub struct ServiceConfig<'a> {
     pub payment_address_type_override: Option<&'a str>,
     pub esplora_url_override: Option<&'a str>,
     pub ord_url_override: Option<&'a str>,
-    pub pulse_url_override: Option<&'a str>,
-    pub pulse_api_token_override: Option<&'a str>,
     pub ascii_mode: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkArg {
     Bitcoin,
@@ -275,7 +250,7 @@ impl std::fmt::Display for NetworkArg {
             NetworkArg::Testnet => "testnet",
             NetworkArg::Regtest => "regtest",
         };
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }
 
@@ -285,7 +260,7 @@ impl std::fmt::Display for SchemeArg {
             SchemeArg::Unified => "unified",
             SchemeArg::Dual => "dual",
         };
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }
 
@@ -296,7 +271,7 @@ impl std::fmt::Display for ProfileModeArg {
             ProfileModeArg::Watch => "watch",
             ProfileModeArg::WatchAddress => "watch-address",
         };
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }
 
@@ -307,7 +282,7 @@ impl std::fmt::Display for PaymentAddressTypeArg {
             PaymentAddressTypeArg::Nested => "nested",
             PaymentAddressTypeArg::Legacy => "legacy",
         };
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }
 
@@ -327,9 +302,8 @@ impl From<Network> for NetworkArg {
         match value {
             Network::Bitcoin => NetworkArg::Bitcoin,
             Network::Signet => NetworkArg::Signet,
-            Network::Testnet => NetworkArg::Testnet,
+            Network::Testnet | Network::Testnet4 => NetworkArg::Testnet,
             Network::Regtest => NetworkArg::Regtest,
-            Network::Testnet4 => NetworkArg::Testnet,
         }
     }
 }
@@ -390,12 +364,18 @@ impl From<PaymentAddressType> for PaymentAddressTypeArg {
     }
 }
 
-pub const SCAN_POLICY_VERSION_MAIN_ONLY: u32 = 1;
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AccountState {
     pub persistence_json: Option<String>,
+    /// Display-only inscription cache (never treated as verified protection state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inscriptions_json: Option<String>,
+    /// Display-only rune balance cache (never treated as verified protection state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runes_json: Option<String>,
+    /// Authenticated sealed Ord details blob encrypted with the profile's dedicated `ord_cache_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_ord_details_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -410,13 +390,15 @@ pub struct Profile {
     pub account_index: u32,
     pub esplora_url: String,
     pub ord_url: String,
-    #[serde(default)]
-    pub pulse_url: String,
     #[serde(default = "default_bitcoin_cli")]
     pub bitcoin_cli: String,
     #[serde(default = "default_bitcoin_cli_args")]
     pub bitcoin_cli_args: Vec<String>,
     pub encrypted_mnemonic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_key: Option<VaultKeyEnvelope>,
+    #[serde(default)]
+    pub has_passphrase: bool,
     #[serde(default)]
     pub mode: ProfileModeArg,
     #[serde(default, alias = "xpub")]
@@ -431,8 +413,6 @@ pub struct Profile {
     pub address_scan_depth: u32,
     pub accounts: BTreeMap<u32, AccountState>,
     pub updated_at_unix: u64,
-    #[serde(default)]
-    pub pulse_session: Option<PulseSession>,
 }
 
 pub fn default_gap_limit() -> u32 {
@@ -449,10 +429,7 @@ impl Profile {
         self.accounts
             .get(&self.account_index)
             .cloned()
-            .unwrap_or(AccountState {
-                persistence_json: None,
-                inscriptions_json: None,
-            })
+            .unwrap_or_default()
     }
 
     pub fn set_account_state(&mut self, state: AccountState) {
@@ -464,28 +441,20 @@ impl Profile {
 #[must_use]
 pub fn default_esplora_url(network: NetworkArg) -> &'static str {
     match network {
-        NetworkArg::Bitcoin => "https://m.exittheloop.com/api",
-        NetworkArg::Signet => "https://mutinynet.com/api",
+        NetworkArg::Bitcoin => "https://esplora.zincwallet.app",
+        NetworkArg::Signet => "https://esplora-signet.zincwallet.app",
         NetworkArg::Testnet => "https://blockstream.info/testnet/api",
-        NetworkArg::Regtest => "https://esplora-rt.exittheloop.com",
+        NetworkArg::Regtest => "https://esplora-regtest.zincwallet.app",
     }
 }
 
 #[must_use]
 pub fn default_ord_url(network: NetworkArg) -> &'static str {
     match network {
-        NetworkArg::Bitcoin => "https://o.exittheloop.com",
-        NetworkArg::Signet => "https://signet.ordinals.com",
+        NetworkArg::Bitcoin => "https://ord.zincwallet.app",
+        NetworkArg::Signet => "https://ord-signet.zincwallet.app",
         NetworkArg::Testnet => "https://testnet.ordinals.com",
-        NetworkArg::Regtest => "https://ord-rt.exittheloop.com",
-    }
-}
-
-#[must_use]
-pub fn default_pulse_url(network: NetworkArg) -> &'static str {
-    match network {
-        NetworkArg::Regtest => "http://localhost:8080",
-        _ => "",
+        NetworkArg::Regtest => "https://ord-regtest.zincwallet.app",
     }
 }
 
@@ -520,8 +489,39 @@ pub fn read_profile(path: &Path) -> Result<Profile, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{set_config_field, ConfigField, PersistedConfig};
+    use super::{
+        default_esplora_url, default_ord_url, read_profile, set_config_field, unset_config_field,
+        write_profile, AccountState, ConfigField, NetworkArg, PaymentAddressTypeArg,
+        PersistedConfig, Profile, ProfileModeArg, SchemeArg, PROFILE_VERSION,
+    };
     use crate::error::AppError;
+    use zinc_core::{AddressScheme, Network, PaymentAddressType, ProfileMode};
+
+    fn sample_profile() -> Profile {
+        Profile {
+            version: PROFILE_VERSION,
+            scan_policy_version: 1,
+            network: NetworkArg::Signet,
+            scheme: SchemeArg::Dual,
+            payment_address_type: PaymentAddressTypeArg::Native,
+            account_index: 0,
+            esplora_url: "https://esplora-signet.zincwallet.app".to_string(),
+            ord_url: "https://ord-signet.zincwallet.app".to_string(),
+            bitcoin_cli: "bitcoin-cli".to_string(),
+            bitcoin_cli_args: vec!["-signet".to_string()],
+            encrypted_mnemonic: Some("ciphertext".to_string()),
+            vault_key: None,
+            has_passphrase: false,
+            mode: ProfileModeArg::Seed,
+            taproot_xpub: None,
+            payment_xpub: None,
+            watch_address: None,
+            account_gap_limit: super::default_gap_limit(),
+            address_scan_depth: super::default_scan_depth(),
+            accounts: std::collections::BTreeMap::new(),
+            updated_at_unix: 1,
+        }
+    }
 
     #[test]
     fn set_config_network_validates_and_canonicalizes() {
@@ -530,6 +530,14 @@ mod tests {
             .expect("mainnet should parse");
         assert_eq!(value.as_str(), Some("bitcoin"));
         assert_eq!(cfg.network.as_deref(), Some("bitcoin"));
+    }
+
+    #[test]
+    fn set_config_profile_rejects_traversal() {
+        let mut cfg = PersistedConfig::default();
+        let err = set_config_field(&mut cfg, ConfigField::Profile, "../bad")
+            .expect_err("traversal profile name should be rejected");
+        assert!(matches!(err, AppError::Invalid(_)));
     }
 
     #[test]
@@ -549,39 +557,6 @@ mod tests {
         assert_eq!(cfg.payment_address_type.as_deref(), Some("nested"));
     }
 
-    use super::{
-        default_esplora_url, default_ord_url, default_pulse_url, read_profile, unset_config_field,
-        write_profile, AccountState, NetworkArg, PaymentAddressTypeArg, Profile, ProfileModeArg,
-        PulseSession, SchemeArg,
-    };
-    use zinc_core::{AddressScheme, Network, PaymentAddressType, ProfileMode};
-
-    fn sample_profile() -> Profile {
-        Profile {
-            version: 1,
-            scan_policy_version: 1,
-            network: NetworkArg::Signet,
-            scheme: SchemeArg::Dual,
-            payment_address_type: PaymentAddressTypeArg::Native,
-            account_index: 0,
-            esplora_url: "https://esplora".to_string(),
-            ord_url: "https://ord".to_string(),
-            pulse_url: "https://pulse".to_string(),
-            bitcoin_cli: "bitcoin-cli".to_string(),
-            bitcoin_cli_args: vec!["-signet".to_string()],
-            encrypted_mnemonic: Some("ciphertext".to_string()),
-            mode: ProfileModeArg::Seed,
-            taproot_xpub: None,
-            payment_xpub: None,
-            watch_address: None,
-            account_gap_limit: super::default_gap_limit(),
-            address_scan_depth: super::default_scan_depth(),
-            accounts: std::collections::BTreeMap::new(),
-            updated_at_unix: 1,
-            pulse_session: None,
-        }
-    }
-
     #[test]
     fn config_field_parse_roundtrips_canonical_keys() {
         for key in super::CONFIG_KEYS {
@@ -592,7 +567,10 @@ mod tests {
 
     #[test]
     fn config_field_parse_accepts_underscore_aliases() {
-        assert_eq!(ConfigField::parse("data_dir").unwrap(), ConfigField::DataDir);
+        assert_eq!(
+            ConfigField::parse("data_dir").unwrap(),
+            ConfigField::DataDir
+        );
         assert_eq!(
             ConfigField::parse("password_env").unwrap(),
             ConfigField::PasswordEnv
@@ -606,10 +584,6 @@ mod tests {
             ConfigField::EsploraUrl
         );
         assert_eq!(ConfigField::parse("ord_url").unwrap(), ConfigField::OrdUrl);
-        assert_eq!(
-            ConfigField::parse("pulse_url").unwrap(),
-            ConfigField::PulseUrl
-        );
     }
 
     #[test]
@@ -637,10 +611,6 @@ mod tests {
         assert_eq!(cfg.esplora_url.as_deref(), Some("https://e"));
         set_config_field(&mut cfg, ConfigField::OrdUrl, "https://o").unwrap();
         assert_eq!(cfg.ord_url.as_deref(), Some("https://o"));
-        set_config_field(&mut cfg, ConfigField::PulseUrl, "https://p").unwrap();
-        assert_eq!(cfg.pulse_url.as_deref(), Some("https://p"));
-        set_config_field(&mut cfg, ConfigField::PulseApiToken, "tok").unwrap();
-        assert_eq!(cfg.pulse_api_token.as_deref(), Some("tok"));
     }
 
     #[test]
@@ -694,14 +664,16 @@ mod tests {
             let back: NetworkArg = core.into();
             assert_eq!(arg.to_string(), back.to_string());
         }
-        // Core-only Testnet4 folds into Testnet.
         let folded: NetworkArg = Network::Testnet4.into();
         assert!(matches!(folded, NetworkArg::Testnet));
     }
 
     #[test]
     fn scheme_and_payment_and_mode_conversions() {
-        assert_eq!(AddressScheme::from(SchemeArg::Unified), AddressScheme::Unified);
+        assert_eq!(
+            AddressScheme::from(SchemeArg::Unified),
+            AddressScheme::Unified
+        );
         assert_eq!(SchemeArg::from(AddressScheme::Dual), SchemeArg::Dual);
 
         assert_eq!(
@@ -714,55 +686,83 @@ mod tests {
         );
 
         assert_eq!(ProfileMode::from(ProfileModeArg::Seed), ProfileMode::Seed);
-        // Both Watch variants map to the core Watch mode.
         assert_eq!(ProfileMode::from(ProfileModeArg::Watch), ProfileMode::Watch);
         assert_eq!(
             ProfileMode::from(ProfileModeArg::WatchAddress),
             ProfileMode::Watch
         );
-        assert_eq!(ProfileModeArg::from(ProfileMode::Watch), ProfileModeArg::Watch);
+        assert_eq!(
+            ProfileModeArg::from(ProfileMode::Watch),
+            ProfileModeArg::Watch
+        );
     }
 
     #[test]
-    fn default_url_helpers_match_network() {
-        assert_eq!(default_esplora_url(NetworkArg::Regtest), "https://esplora-rt.exittheloop.com");
-        assert_eq!(default_ord_url(NetworkArg::Signet), "https://signet.ordinals.com");
-        assert_eq!(default_pulse_url(NetworkArg::Regtest), "http://localhost:8080");
-        assert_eq!(default_pulse_url(NetworkArg::Bitcoin), "");
+    fn default_url_helpers_match_zincwallet_endpoints() {
+        assert_eq!(
+            default_esplora_url(NetworkArg::Bitcoin),
+            "https://esplora.zincwallet.app"
+        );
+        assert_eq!(
+            default_ord_url(NetworkArg::Bitcoin),
+            "https://ord.zincwallet.app"
+        );
+        assert_eq!(
+            default_esplora_url(NetworkArg::Signet),
+            "https://esplora-signet.zincwallet.app"
+        );
+        assert_eq!(
+            default_ord_url(NetworkArg::Signet),
+            "https://ord-signet.zincwallet.app"
+        );
+        assert_eq!(
+            default_esplora_url(NetworkArg::Testnet),
+            "https://blockstream.info/testnet/api"
+        );
+        assert_eq!(
+            default_ord_url(NetworkArg::Testnet),
+            "https://testnet.ordinals.com"
+        );
+        assert_eq!(
+            default_esplora_url(NetworkArg::Regtest),
+            "https://esplora-regtest.zincwallet.app"
+        );
+        assert_eq!(
+            default_ord_url(NetworkArg::Regtest),
+            "https://ord-regtest.zincwallet.app"
+        );
     }
 
     #[test]
     fn persisted_config_serde_roundtrip() {
-        let mut cfg = PersistedConfig::default();
-        cfg.network = Some("signet".to_string());
-        cfg.ascii = Some(true);
-        cfg.pulse_session = Some(PulseSession {
-            access_token: "at".to_string(),
-            refresh_token: Some("rt".to_string()),
-            expires_at_unix: 42,
-            metadata: Some(serde_json::json!({"k": "v"})),
-        });
+        let cfg = PersistedConfig {
+            network: Some("signet".to_string()),
+            ascii: Some(true),
+            ..PersistedConfig::default()
+        };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: PersistedConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.network.as_deref(), Some("signet"));
         assert_eq!(back.ascii, Some(true));
-        assert_eq!(back.pulse_session, cfg.pulse_session);
     }
 
     #[test]
     fn profile_account_state_default_and_set() {
         let mut profile = sample_profile();
-        // No stored state yet -> default (all None).
         let state = profile.account_state();
         assert!(state.persistence_json.is_none());
         assert!(state.inscriptions_json.is_none());
+        assert!(state.sealed_ord_details_b64.is_none());
 
         profile.set_account_state(AccountState {
             persistence_json: Some("{\"p\":1}".to_string()),
             inscriptions_json: None,
+            runes_json: None,
+            sealed_ord_details_b64: Some("YWJj".to_string()),
         });
         let state = profile.account_state();
         assert_eq!(state.persistence_json.as_deref(), Some("{\"p\":1}"));
+        assert_eq!(state.sealed_ord_details_b64.as_deref(), Some("YWJj"));
     }
 
     #[test]
@@ -773,7 +773,7 @@ mod tests {
         write_profile(&path, &profile).expect("write profile");
         let loaded = read_profile(&path).expect("read profile");
         assert_eq!(loaded.network.to_string(), "signet");
-        assert_eq!(loaded.esplora_url, "https://esplora");
+        assert_eq!(loaded.esplora_url, "https://esplora-signet.zincwallet.app");
         assert_eq!(loaded.encrypted_mnemonic.as_deref(), Some("ciphertext"));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,6 @@
 # zinc-cli Command Contract v1
 
-Status: Implemented (`schema_version = "1.0"`, CLI v0.5.0)
+Status: Implemented (`schema_version = "1.0"`, CLI v0.6.0)
 Scope: Native CLI command contract for both human users and AI agents.
 
 This document defines the active `v1` command contract. For runtime machine-generated schemas from the compiled binary, run `zinc-cli --agent schema` (or `zinc-cli --agent schema "<command>"`).
@@ -107,7 +107,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 | `auth` | `11` | `auth_failed` | `false` | Missing or incorrect wallet password, passphrase, or vault DEK |
 | `network` | `12` | `network_error`, `network_timeout`, `<dep>_<category_or_upstream>` (e.g. `ord_index_lag`, `ord_rate_limited`, `esplora_timeout`) | `true` (broadcast: only `rate_limited`/`offline`/`unavailable`) | Remote Esplora/Ord/Electrum transport or backend failure |
 | `insufficient_funds` | `13` | `insufficient_funds` | `false` | Confirmed spendable BTC or Rune balance insufficient |
-| `policy` | `14` | `policy_blocked`, `spending_policy_blocked` | `false` | Blocked by Ordinal/Rune Shield strict mode or `SpendingPolicy` guardrails |
+| `policy` | `14` | `policy_blocked`, `spending_policy_blocked`, `sale_asset_mismatch`, `sale_proceeds_below_minimum`, `sale_lockbox_unsafe`, `sale_ack_required` | `false` | Blocked by Ordinal/Rune Shield strict mode, `SpendingPolicy` guardrails, or `sale authorize` safety gates |
 | `not_found` | `15` | `not_found` | `false` | Requested profile, snapshot, Rune, owned address, or command schema not found |
 | `capability` | `16` | `capability_missing` | `false` | Command requires a `Seed` profile; active profile is `Watch`-only |
 | `internal` | `1` | `internal_error` | `false` | Unexpected internal error |
@@ -125,7 +125,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 | `VaultMode` | `password_kek \| key_env \| key_file` |
 | `BtcBalance` | `{ immature: u64, trusted_pending: u64, untrusted_pending: u64, confirmed: u64 }` |
 | `PsbtPolicy` | `{ safe_to_send: bool, inscription_risk: "none" \| "low" \| "medium" \| "high" \| "unknown", reasons: string[] }` |
-| `SpendingPolicy` | `{ max_sats_per_tx?: u64, max_fee_sats?: u64, max_fee_rate_sat_vb?: f64, allow_broadcast?: bool, allow_protected_assets?: bool, allowed_networks?: Network[], allowed_recipients?: string[] }` |
+| `SpendingPolicy` | `{ max_sats_per_tx?: u64, max_fee_sats?: u64, max_fee_rate_sat_vb?: f64, allow_broadcast?: bool, allow_protected_assets?: bool, allow_sale_authorization?: bool, min_sale_proceeds_sats?: u64, allowed_networks?: Network[], allowed_recipients?: string[] }` |
 
 ## 7) Command Contracts (Default Build)
 
@@ -168,11 +168,22 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
   - Live Esplora + Ord reconciliation by default; `--offline` skips network sync.
   - Success: `analysis`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `policy`
 - `psbt sign (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--sign-inputs 0,1] [--sighash N] [--finalize] [--out-file <path>] [--dry-run]`
-  - Seed profile required; runs live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield policy check before signing.
+  - Seed profile required; runs live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield policy check before signing. Remains strictly `ALL/DEFAULT` on wallet-signed inputs.
   - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
+- `psbt sign-batch (--batch <json> | --batch-file <path> | --batch-stdin) [--out-file <path>] [--dry-run]`
+  - Seed profile required; signs 1–16 PSBTs atomically under one unlock and one live reconciliation via `preflight_psbt_batch_plan` + `sign_psbt_batch`, enforcing `SpendingPolicy` and Shield checks on every entry before signing any entry.
+  - Success: `entries` (`[{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }]`), `dry_run`, `request_sha256`
 - `psbt broadcast (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--dry-run]`
   - Seed profile required; runs live reconciliation, `SpendingPolicy` (`is_broadcast = true`), and Ordinal/Rune Shield check before broadcast. `--dry-run` returns deterministic extracted `txid` without broadcasting.
   - Success: `txid`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
+
+### 7.4b `sale`
+- `sale review (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--sighash 131|129]`
+  - Read-only (no profile lock, never signs). Runs `zinc-core`'s verified `SignatureAuthorization` capture/resolve/apply pipeline plus Taproot lockbox safety inspection (wallet-owned `tap_internal_key` + complete script-tree disclosure).
+  - Success: `psbt`, `psbt_sha256`, `dry_run` (`true`), `sighash`, `carrier_value_sats`, `committed_owned_payment_sats`, `minimum_proceeds_sats`, `payment_exclusivity`, `future_fee_verified`, `asset_destination_verified`, `authorized_inputs`, `lockbox`, `review_id`, `request_sha256`, `analysis`
+- `sale authorize (--psbt <b64> | --psbt-file <path> | --psbt-stdin) --min-proceeds-sats <u64> [--dispose-rune <block:tx>=<raw_u128>]... [--dispose-inscription <id>]... [--ack-carrier-disposal] [--sighash 131|129] [--out-file <path>] [--dry-run]`
+  - Seed profile required. Enforces `SpendingPolicy.enforce_sale_authorization`, exact disposed-asset manifest matching (`sale_asset_mismatch`), minimum proceeds floor (`sale_proceeds_below_minimum`), Taproot lockbox safety (`sale_lockbox_unsafe`), and `--ack-carrier-disposal` (`sale_ack_required`) before returning a 65-byte partial-sighash Taproot key-path (`tap_key_sig`) or script-path (`tap_script_sig`) signature.
+  - Success: same payload fields as `sale review` with signed `psbt`, updated `psbt_sha256`, and `dry_run: false` (or `true` under `--dry-run`).
 
 ### 7.5 `rune`
 - `rune list [--limit N] [--sync]`
@@ -210,20 +221,21 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 - `version`: version string / metadata
 
 ### 7.9 Opt-In Features (Disabled in Default Builds)
-- **`--features mcp`:** `mcp serve` — newline-delimited stdio JSON-RPC 2.0 server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 19 wallet tools with `agent = true`, `PolicyMode::Strict`, `SpendingPolicy`, and `ProfileLock` enforced.
+- **`--features mcp`:** `mcp serve` — newline-delimited stdio JSON-RPC 2.0 server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 22 wallet tools with `agent = true`, `PolicyMode::Strict`, `SpendingPolicy`, and `ProfileLock` enforced.
 - **`--features linked-agents`:** hidden `pair` (`start|finish|list|show|pause|resume|revoke`) and `intent` (`pair|send|wait-receipt|fixture-generate|fixture-verify`) subcommands for remote sign-intent pairing and approvals over Nostr.
 
 ## 8) Input Source, Stdin & Locking Rules
 
-1. For `psbt analyze`, `psbt sign`, and `psbt broadcast`, exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin` is required.
-2. `--password-stdin` cannot be combined with `--psbt-stdin` or `--passphrase-stdin`.
+1. For `psbt analyze`, `psbt sign`, `psbt broadcast`, `sale review`, and `sale authorize`, exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin` is required. For `psbt sign-batch`, exactly one of `--batch`, `--batch-file`, or `--batch-stdin` is required.
+2. `--password-stdin` cannot be combined with `--psbt-stdin`, `--batch-stdin`, `--message-stdin`, or `--passphrase-stdin`.
 3. `--passphrase-env` cannot be combined with `--passphrase-stdin`, and neither is permitted on watch-only `wallet import`.
-4. Profile locking uses `fs2` OS advisory exclusive locks (`try_lock_exclusive`) and is acquired only on mutating commands (`wallet init|import|migrate`, `sync chain|ordinals`, `psbt create|sign|broadcast`, `rune send`, `address --new`, `account use`, `snapshot save|restore`, `scenario *`, plus brief persistence lock in `wait balance`). Read-only commands (`wallet info`, `balance`, `utxo list`, `rune list`, `inscription list`, `tx list`, `psbt analyze`, `message sign|verify`, `policy show`, `schema`, `doctor`, `wait tx-confirmed`) do not acquire an exclusive profile lock.
+4. Profile locking uses `fs2` OS advisory exclusive locks (`try_lock_exclusive`) and is acquired only on mutating commands (`wallet init|import|migrate`, `sync chain|ordinals`, `psbt create|sign|broadcast`, non-dry-run `psbt sign-batch`, non-dry-run `sale authorize`, `rune send`, `address --new`, `account use`, `snapshot save|restore`, `scenario *`, plus brief persistence lock in `wait balance`). Read-only commands (`wallet info`, `balance`, `utxo list`, `rune list`, `inscription list`, `tx list`, `psbt analyze`, `sale review`, dry-run `sale authorize`, dry-run `psbt sign-batch`, `message sign|verify`, `policy show`, `schema`, `doctor`, `wait tx-confirmed`) do not acquire an exclusive profile lock.
 
 ## 9) Security & Policy Contract
 
 1. Agents should always run with `--agent` (keeping `--policy-mode strict` enabled by default).
-2. In `--policy-mode strict`, `psbt sign`, `psbt broadcast`, and `rune send` fail closed with `error.type = "policy"`, `error.code = "policy_blocked"` (exit `14`) whenever `AnalysisResult` reports `Warn`/`Danger`, burned inscriptions/rare sats, Rune burn/cenotaph, or unverified indexer state.
-3. `SpendingPolicy` (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix) is enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`, and can **never** be bypassed with `--policy-mode warn` (`error.code = "spending_policy_blocked"`, exit `14`).
-4. User-writable `<data_dir>/policy.json` is an LLM-mistake guardrail; an adversarial enforcement boundary requires a root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
-5. Structured `stderr` logs (`--log-json`) emit JSON lines with `event` (`command_start|command_finish|command_error`), `correlation_id`, `command`, `ts_unix_ms`, and outcome fields without affecting `stdout`.
+2. In `--policy-mode strict`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, and `rune send` fail closed with `error.type = "policy"`, `error.code = "policy_blocked"` (exit `14`) whenever `AnalysisResult` reports `Warn`/`Danger`, burned inscriptions/rare sats, Rune burn/cenotaph, or unverified indexer state (with foreign unselected `0x83` inputs tolerated in marketplace purchase PSBTs without relaxing wallet-input checks).
+3. `SpendingPolicy` (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix) is enforced on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`, and can **never** be bypassed with `--policy-mode warn` (`error.code = "spending_policy_blocked"`, exit `14`).
+4. Partial-sighash listings (`0x83` / `0x81`) are accepted ONLY through `sale authorize` after `zinc-core` `SignatureAuthorization` verification, exact disposed-asset manifest matching, minimum proceeds floor checks, Taproot lockbox safety checks (wallet-owned `tap_internal_key` + full script-tree disclosure), and `--ack-carrier-disposal`.
+5. User-writable `<data_dir>/policy.json` is an LLM-mistake guardrail; an adversarial enforcement boundary requires a root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
+6. Structured `stderr` logs (`--log-json`) emit JSON lines with `event` (`command_start|command_finish|command_error`), `correlation_id`, `command`, `ts_unix_ms`, and outcome fields without affecting `stdout`.

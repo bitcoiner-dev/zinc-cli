@@ -112,15 +112,24 @@ When `--idempotency-key` is passed on a mutating command, success envelopes also
   - `analysis` (`AnalysisResult` from Ordinal/Rune Shield), `safe_to_send` (`bool`), `inscription_risk` (`"none" | "low" | "medium" | "high" | "unknown"`), `policy_reasons` (`string[]`), `policy` (`{ safe_to_send, inscription_risk, reasons }`)
 - `psbt sign`:
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
+- `psbt sign-batch`:
+  - `entries` (`Array<{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }>`), `dry_run` (`bool`), `request_sha256` (`hex`)
 - `psbt broadcast`:
   - `txid` (`string`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
+- `sale review` / `sale authorize`:
+  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `sighash` (`u8`: `131` or `129`), `carrier_value_sats` (`u64`), `committed_owned_payment_sats` (`u64`), `minimum_proceeds_sats` (`u64`), `payment_exclusivity` (`string`), `future_fee_verified` (`bool`), `asset_destination_verified` (`bool`), `authorized_inputs` (`Array<{ input_index, outpoint, value_sats, sighash, signing_address, inscriptions, runes, conditions }>`), `lockbox` (`{ is_script_path, internal_key?, internal_key_owned_by_wallet, script_tree_fully_disclosed, disclosed_leaf_count, opaque_sibling_hashes, leaf_hashes }`), `review_id` (`string`), `request_sha256` (`hex`), `analysis` (`AnalysisResult`)
 - `rune send`:
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`), `rune_id` (`string`), `amount` (`string`, raw `u128` base units), `fee_sats` (`u64`), `vsize` (`u64`), `postage_sats` (`u64`), `intent` (`RuneTransferIntent`)
 
-Input modes for `psbt analyze|sign|broadcast` (exactly one required):
+Input modes for `psbt analyze|sign|broadcast` and `sale review|authorize` (exactly one required):
 - `--psbt <base64>`
 - `--psbt-file <path>`
 - `--psbt-stdin` (cannot be combined with `--password-stdin`)
+
+Input modes for `psbt sign-batch` (exactly one required):
+- `--batch <json>`
+- `--batch-file <path>`
+- `--batch-stdin` (cannot be combined with `--password-stdin`)
 
 ## Message Signing (BIP-322 Simple)
 
@@ -132,7 +141,7 @@ Input modes for `psbt analyze|sign|broadcast` (exactly one required):
 ## Policy & Introspection
 
 - `policy show`:
-  - `effective`: `SpendingPolicy` (`max_sats_per_tx?`, `max_fee_sats?`, `max_fee_rate_sat_vb?`, `allow_broadcast?`, `allow_protected_assets?`, `allowed_networks?`, `allowed_recipients?`)
+  - `effective`: `SpendingPolicy` (`max_sats_per_tx?`, `max_fee_sats?`, `max_fee_rate_sat_vb?`, `allow_broadcast?`, `allow_protected_assets?`, `allow_sale_authorization?`, `min_sale_proceeds_sats?`, `allowed_networks?`, `allowed_recipients?`)
   - `sources`: array of `{ source: "user" | "system", path: string, loaded: bool, policy?: SpendingPolicy }`
 - `schema [command...]`:
   - `schema_version` (`"1.0"`), `cli_version` (`string`), `filter` (`string | null`), `global_flags` (`SchemaArgInfo[]`), `commands` (`SchemaCommandInfo[]`), `error_codes` (`ErrorCodeInfo[]`), `schemas` (JSON Schema map for `SuccessEnvelope`, `ErrorEnvelope`, `ErrorResponseEnvelope`, `PsbtPolicy`, `SpendingPolicy`, `LoadedSpendingPolicy`, `BtcBalance`)

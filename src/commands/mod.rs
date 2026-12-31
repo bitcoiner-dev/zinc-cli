@@ -11,6 +11,7 @@ pub mod message;
 pub mod policy;
 pub mod psbt;
 pub mod rune;
+pub mod sale;
 pub mod scenario;
 pub mod schema;
 pub mod setup;

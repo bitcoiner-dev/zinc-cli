@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-04-06
+
+### Added
+- **Verified partial-sighash sale authorization (`sale review` & `sale authorize`):**
+  - Dedicated commands backed by `zinc-core 0.17.3`'s `SignatureAuthorization` pipeline (`capture_signature_authorization_review` -> `resolve` -> `apply_signature_authorization_review` -> `preflight_psbt_batch_plan` -> `sign_psbt_batch`) for verified `SIGHASH_SINGLE|ANYONECANPAY` (`0x83`) and `SIGHASH_ALL|ANYONECANPAY` (`0x81`) Rune and inscription listings.
+  - Supports both Taproot key-path listings (`tap_key_sig`) and confirmed 2-of-2 Taproot lockbox script-path listings (`tap_script_sig`) without weakening ordinary `psbt sign` or `--policy-mode strict` (which remain strictly `ALL/DEFAULT` on wallet-signed inputs).
+  - Enforces CLI-side sale guardrails before signing:
+    - exact disposed asset manifest matching (`--dispose-rune <block:tx>=<raw_u128>`, `--dispose-inscription <id>`, failing with `sale_asset_mismatch`);
+    - mandatory minimum net proceeds floor (`--min-proceeds-sats <u64>`, failing with `sale_proceeds_below_minimum`);
+    - explicit carrier-disposal acknowledgment (`--ack-carrier-disposal`, failing with `sale_ack_required`);
+    - Taproot lockbox safety verification requiring a wallet-owned `tap_internal_key` (unilateral on-chain recovery path) and complete Taproot script-tree disclosure with zero opaque sibling hashes (`sale_lockbox_unsafe`);
+    - `--dry-run` preview without signing or persisting state.
+- **Atomic batch PSBT signing (`psbt sign-batch`):**
+  - Signs 1–16 PSBTs atomically under a single vault unlock and single live Esplora/Ord sync via `zinc-core`'s `preflight_psbt_batch_plan` + `sign_psbt_batch`.
+  - Accepts `--batch <json>`, `--batch-file <path>`, or `--batch-stdin`, plus `--out-file <path>` and `--dry-run`.
+  - Runs `SpendingPolicy` and Ordinal/Rune Shield checks across every entry before signing; if any entry fails, no entry is signed.
+- **Sale-specific `SpendingPolicy` guardrails:**
+  - Added `allow_sale_authorization` (optional `bool`; defaults to blocked when `allow_protected_assets == false`) and `min_sale_proceeds_sats` (optional `u64`), merged strictest-wins across user and root-owned system `policy.json` files and enforced unconditionally on `sale authorize`.
+- **Expanded MCP server (`--features mcp`):**
+  - Added `sale_review`, `sale_authorize`, and `psbt_sign_batch` tools to `zinc-cli mcp serve` (now 22 tools total).
+- **Idempotency & locking coverage:**
+  - Redacts signed PSBTs from idempotency caches on `psbt sign-batch` and `sale authorize`, and scopes OS advisory profile locking strictly to non-dry-run mutating invocations.
+
 ## [0.5.0] - 2026-04-06
 
 ### Breaking Changes

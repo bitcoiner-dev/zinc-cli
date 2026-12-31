@@ -40,6 +40,13 @@ pub struct SpendingPolicy {
     /// Allowlist of recipient Bitcoin addresses permitted for external outputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_recipients: Option<Vec<String>>,
+    /// Whether explicit carrier-disposal `sale authorize` (`0x83`/`0x81`) is permitted.
+    /// When omitted and `allow_protected_assets` is `false`, `sale authorize` is also blocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_sale_authorization: Option<bool>,
+    /// Minimum net proceeds (payout minus carrier input value, in sats) required for `sale authorize`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_sale_proceeds_sats: Option<u64>,
 }
 
 /// Source descriptor reported by `policy show`.
@@ -139,6 +146,19 @@ impl SpendingPolicy {
             (None, None) => None,
         };
 
+        let allow_sale_authorization = match (
+            self.allow_sale_authorization,
+            other.allow_sale_authorization,
+        ) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        };
+        let min_sale_proceeds_sats =
+            match (self.min_sale_proceeds_sats, other.min_sale_proceeds_sats) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+
         Self {
             max_sats_per_tx,
             max_fee_sats,
@@ -147,6 +167,8 @@ impl SpendingPolicy {
             allow_protected_assets,
             allowed_networks,
             allowed_recipients,
+            allow_sale_authorization,
+            min_sale_proceeds_sats,
         }
     }
 
@@ -160,6 +182,8 @@ impl SpendingPolicy {
             || self.allow_protected_assets.is_some()
             || self.allowed_networks.is_some()
             || self.allowed_recipients.is_some()
+            || self.allow_sale_authorization.is_some()
+            || self.min_sale_proceeds_sats.is_some()
     }
 
     /// Enforce all configured guardrails against `ctx`.
@@ -236,6 +260,60 @@ impl SpendingPolicy {
                         ));
                     }
                 }
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::spending_policy(violations.join("; ")))
+        }
+    }
+
+    /// Enforce spending guardrails specifically for explicit carrier-disposal `sale authorize`.
+    /// Never bypassed by `--policy-mode warn`.
+    pub fn enforce_sale_authorization(
+        &self,
+        network: NetworkArg,
+        minimum_proceeds_sats: u64,
+    ) -> Result<(), AppError> {
+        let mut violations = Vec::new();
+
+        if let Some(allowed) = &self.allowed_networks {
+            if !allowed.contains(&network) {
+                let allowed_list = if allowed.is_empty() {
+                    "none".to_string()
+                } else {
+                    allowed
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                violations.push(format!(
+                    "network '{network}' is not in allowed_networks [{allowed_list}]"
+                ));
+            }
+        }
+
+        if self.allow_sale_authorization == Some(false) {
+            violations.push(
+                "sale authorization is disabled by allow_sale_authorization=false".to_string(),
+            );
+        } else if self.allow_sale_authorization.is_none()
+            && self.allow_protected_assets == Some(false)
+        {
+            violations.push(
+                "sale authorization touches protected assets and is disabled by allow_protected_assets=false (set allow_sale_authorization=true explicitly to allow)"
+                    .to_string(),
+            );
+        }
+
+        if let Some(min_floor) = self.min_sale_proceeds_sats {
+            if minimum_proceeds_sats < min_floor {
+                violations.push(format!(
+                    "sale net proceeds {minimum_proceeds_sats} sats is below min_sale_proceeds_sats ({min_floor} sats)"
+                ));
             }
         }
 
@@ -436,6 +514,8 @@ mod tests {
             allow_protected_assets: Some(true),
             allowed_networks: Some(vec![NetworkArg::Bitcoin, NetworkArg::Signet]),
             allowed_recipients: Some(vec!["bc1qa".to_string(), "bc1qb".to_string()]),
+            allow_sale_authorization: Some(true),
+            min_sale_proceeds_sats: Some(10_000),
         };
         let system = SpendingPolicy {
             max_sats_per_tx: Some(25_000),
@@ -445,6 +525,8 @@ mod tests {
             allow_protected_assets: None,
             allowed_networks: Some(vec![NetworkArg::Signet, NetworkArg::Regtest]),
             allowed_recipients: Some(vec!["bc1qb".to_string(), "bc1qc".to_string()]),
+            allow_sale_authorization: Some(false),
+            min_sale_proceeds_sats: Some(50_000),
         };
 
         let merged = user.merge_strictest(&system);
@@ -455,6 +537,8 @@ mod tests {
         assert_eq!(merged.allow_protected_assets, Some(true));
         assert_eq!(merged.allowed_networks, Some(vec![NetworkArg::Signet]));
         assert_eq!(merged.allowed_recipients, Some(vec!["bc1qb".to_string()]));
+        assert_eq!(merged.allow_sale_authorization, Some(false));
+        assert_eq!(merged.min_sale_proceeds_sats, Some(50_000));
     }
 
     #[test]
@@ -467,6 +551,7 @@ mod tests {
             allow_protected_assets: Some(false),
             allowed_networks: Some(vec![NetworkArg::Signet]),
             allowed_recipients: Some(vec!["tb1qallowed".to_string()]),
+            ..SpendingPolicy::default()
         };
 
         let recipients = vec!["tb1qother".to_string()];
@@ -508,6 +593,7 @@ mod tests {
             allow_protected_assets: Some(false),
             allowed_networks: Some(vec![NetworkArg::Signet]),
             allowed_recipients: Some(vec!["tb1qallowed".to_string()]),
+            ..SpendingPolicy::default()
         };
         let recipients = vec!["tb1qallowed".to_string()];
         let ctx = SpendingCheckContext {
@@ -576,5 +662,54 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforce_sale_authorization_enforces_flag_fallback_network_and_proceeds_floor() {
+        let disallowed = SpendingPolicy {
+            allow_sale_authorization: Some(false),
+            ..SpendingPolicy::default()
+        };
+        let err = disallowed
+            .enforce_sale_authorization(NetworkArg::Bitcoin, 100_000)
+            .expect_err("explicit allow_sale_authorization=false must block");
+        assert_eq!(err.exit_code(), 14);
+        assert_eq!(err.code(), "spending_policy_blocked");
+        assert!(err.to_string().contains("allow_sale_authorization=false"));
+
+        let fallback = SpendingPolicy {
+            allow_protected_assets: Some(false),
+            ..SpendingPolicy::default()
+        };
+        let err = fallback
+            .enforce_sale_authorization(NetworkArg::Bitcoin, 100_000)
+            .expect_err(
+                "allow_protected_assets=false blocks sales when allow_sale_authorization is unset",
+            );
+        assert_eq!(err.exit_code(), 14);
+        assert!(err.to_string().contains("allow_protected_assets=false"));
+
+        let opt_in = SpendingPolicy {
+            allow_protected_assets: Some(false),
+            allow_sale_authorization: Some(true),
+            min_sale_proceeds_sats: Some(50_000),
+            allowed_networks: Some(vec![NetworkArg::Bitcoin, NetworkArg::Regtest]),
+            ..SpendingPolicy::default()
+        };
+        opt_in
+            .enforce_sale_authorization(NetworkArg::Bitcoin, 50_000)
+            .expect("explicit allow_sale_authorization=true permits sale at proceeds floor");
+
+        let below_floor = opt_in
+            .enforce_sale_authorization(NetworkArg::Bitcoin, 49_999)
+            .expect_err("proceeds below min_sale_proceeds_sats must block");
+        assert_eq!(below_floor.exit_code(), 14);
+        assert!(below_floor.to_string().contains("min_sale_proceeds_sats"));
+
+        let wrong_net = opt_in
+            .enforce_sale_authorization(NetworkArg::Signet, 100_000)
+            .expect_err("disallowed network must block sale authorization");
+        assert_eq!(wrong_net.exit_code(), 14);
+        assert!(wrong_net.to_string().contains("allowed_networks"));
     }
 }

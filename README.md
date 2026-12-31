@@ -78,7 +78,8 @@ Expected `--agent` success envelope:
 - **Wallet lifecycle (Vault v3):** `wallet init|import|info|reveal-mnemonic|migrate` (Seed, Watch xpub, and WatchAddress modes; optional BIP-39 passphrase via `--passphrase-env`/`--passphrase-stdin`; `password_kek`, `key_env`, and `key_file` unlock modes)
 - **Sync & sealed Ord cache:** `sync chain`, `sync ordinals` (live Esplora + Ord reconciliation with authenticated sealed Ord cache)
 - **Addresses, balances, UTXOs & assets:** `address taproot|payment`, `balance`, `utxo list`, `inscription list`, `rune list`, `tx list`
-- **Audited transfers & Shield:** `psbt create|analyze|sign|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
+- **Audited transfers & Shield:** `psbt create|analyze|sign|sign-batch|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, atomic multi-PSBT batch signing under one unlock, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
+- **Verified partial-sighash sale authorization:** `sale review` and `sale authorize` for verified `0x83` / `0x81` Rune & inscription listings (Taproot key-path and confirmed 2-of-2 Taproot lockbox script-path), with exact disposed-asset manifest verification, minimum proceeds floors, wallet-owned lockbox key-path recovery checks, and full Taproot script-tree disclosure while keeping ordinary `psbt sign` strictly `ALL/DEFAULT`
 - **BIP-322 simple message proofs:** `message sign` (Seed profile) and offline `message verify` (no wallet profile required)
 - **Guardrails & introspection:** `policy show`, `schema [command]` (dynamic CLI + JSON Schema introspection)
 - **Accounts, waits & operations:** `account list|use`, `wait tx-confirmed|balance`, `snapshot save|restore|list`, `lock info|clear`, `scenario mine|fund|reset`, `config show|set|unset`, `setup`, `doctor`, `version`
@@ -86,7 +87,7 @@ Expected `--agent` success envelope:
 
 ## Spending Guardrails & Security Model
 
-`zinc-cli` supports declarative spending guardrails (`max_sats_per_tx`, `max_fee_sats`, `max_fee_rate_sat_vb`, `allow_broadcast`, `allow_protected_assets`, `allowed_networks`, `allowed_recipients`) inspected via `zinc-cli policy show` and unconditionally enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send` (never bypassed by `--policy-mode warn`):
+`zinc-cli` supports declarative spending guardrails (`max_sats_per_tx`, `max_fee_sats`, `max_fee_rate_sat_vb`, `allow_broadcast`, `allow_protected_assets`, `allow_sale_authorization`, `min_sale_proceeds_sats`, `allowed_networks`, `allowed_recipients`) inspected via `zinc-cli policy show` and unconditionally enforced on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send` (never bypassed by `--policy-mode warn`):
 
 - **User policy (`<data_dir>/policy.json`):** Protects against accidental LLM mistakes, prompt injection slips, and buggy automation. Because it is user-writable, treat it as a guardrail rather than a hard security boundary against an adversarial process running as the same OS user.
 - **System policy (`/etc/zinc-cli/policy.json` on Unix):** Loaded automatically when root-owned (`uid 0`) and not group/world-writable, and merged with the user policy by taking the strictest constraint on every field. Use a root-owned system policy—or run `zinc-cli mcp serve` under a separate OS user with isolated vault credentials—when an untrusted agent requires an enforceable boundary.

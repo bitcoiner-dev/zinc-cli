@@ -167,6 +167,8 @@ pub enum Command {
     Mcp(McpArgs),
     Tx(TxArgs),
     Psbt(PsbtArgs),
+    /// Explicit carrier-disposal sale review and authorization (`0x83`/`0x81`, separate from ordinary `psbt sign`)
+    Sale(SaleArgs),
     #[cfg(feature = "linked-agents")]
     #[command(hide = true)]
     Intent(IntentArgs),
@@ -386,6 +388,28 @@ pub enum PsbtAction {
         #[arg(
             long,
             help = "Verify policy and preview without signing or writing files"
+        )]
+        dry_run: bool,
+    },
+    /// Sign a batch of 1-16 PSBTs atomically under one unlock and one live sync
+    SignBatch {
+        #[arg(
+            long,
+            help = "JSON batch request string (array of entries or {entries: [...]})"
+        )]
+        batch: Option<String>,
+        #[arg(long, help = "Path to JSON batch request file")]
+        batch_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Read JSON batch request from stdin (mutually exclusive with --password-stdin)"
+        )]
+        batch_stdin: bool,
+        #[arg(long, help = "Write signed batch JSON output to file")]
+        out_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Preflight all entries and verify policy without signing or writing files"
         )]
         dry_run: bool,
     },
@@ -775,6 +799,91 @@ pub enum MessageAction {
             help = "Proof encoding format (auto-detected from 'smp' prefix when omitted)"
         )]
         format: Option<MessageProofFormatArg>,
+    },
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct SaleArgs {
+    #[command(subcommand)]
+    pub action: SaleAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SaleAction {
+    /// Review a carrier-disposal sale PSBT (key-path or 2-of-2 lockbox) without signing
+    Review {
+        #[arg(long)]
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
+        #[arg(long)]
+        psbt_stdin: bool,
+        #[arg(
+            long,
+            help = "Optional unconfirmed ALL/DEFAULT Rune split parent PSBT (base64)"
+        )]
+        parent_psbt: Option<String>,
+        #[arg(
+            long,
+            help = "Optional path to unconfirmed ALL/DEFAULT Rune split parent PSBT file"
+        )]
+        parent_psbt_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Partial sighash mode: 131 (0x83 SINGLE|ANYONECANPAY, default) or 129 (0x81 ALL|ANYONECANPAY)"
+        )]
+        sighash: Option<u8>,
+    },
+    /// Authorize explicit carrier disposal (0x83/0x81) after verifying assets, payout, and lockbox safety
+    Authorize {
+        #[arg(long)]
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
+        #[arg(long)]
+        psbt_stdin: bool,
+        #[arg(
+            long,
+            help = "Optional unconfirmed ALL/DEFAULT Rune split parent PSBT (base64)"
+        )]
+        parent_psbt: Option<String>,
+        #[arg(
+            long,
+            help = "Optional path to unconfirmed ALL/DEFAULT Rune split parent PSBT file"
+        )]
+        parent_psbt_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Partial sighash mode: 131 (0x83 SINGLE|ANYONECANPAY, default) or 129 (0x81 ALL|ANYONECANPAY)"
+        )]
+        sighash: Option<u8>,
+        #[arg(
+            long,
+            help = "Required minimum net proceeds in sats (committed owned payout minus carrier input value)"
+        )]
+        min_proceeds_sats: Option<u64>,
+        #[arg(
+            long = "dispose-rune",
+            help = "Exact Rune holding disposed on the carrier (<block:tx>=<raw_u128>, repeatable)"
+        )]
+        dispose_rune: Vec<String>,
+        #[arg(
+            long = "dispose-inscription",
+            help = "Exact inscription ID disposed on the carrier (repeatable)"
+        )]
+        dispose_inscription: Vec<String>,
+        #[arg(
+            long,
+            help = "Explicitly acknowledge carrier disposal, non-expiring partial signature, and uncommitted future fee/destination"
+        )]
+        ack_carrier_disposal: bool,
+        #[arg(long, help = "Optional path to write the signed sale PSBT")]
+        out_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Run full Core review and guardrail checks without signing"
+        )]
+        dry_run: bool,
     },
 }
 

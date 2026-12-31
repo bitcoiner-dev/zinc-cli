@@ -96,7 +96,10 @@ const COMMAND_LIST: &[&str] = &[
     "psbt create",
     "psbt analyze",
     "psbt sign",
+    "psbt sign-batch",
     "psbt broadcast",
+    "sale review",
+    "sale authorize",
     "account list",
     "account use",
     "wait tx-confirmed",
@@ -814,7 +817,12 @@ fn is_mutating_command(command: &Command) -> bool {
             &args.action,
             crate::cli::PsbtAction::Create { dry_run: false, .. }
                 | crate::cli::PsbtAction::Sign { dry_run: false, .. }
+                | crate::cli::PsbtAction::SignBatch { dry_run: false, .. }
                 | crate::cli::PsbtAction::Broadcast { dry_run: false, .. }
+        ),
+        Command::Sale(args) => matches!(
+            &args.action,
+            crate::cli::SaleAction::Authorize { dry_run: false, .. }
         ),
         Command::Rune(args) => matches!(
             &args.action,
@@ -846,7 +854,11 @@ fn command_fingerprint(cli: &Cli) -> String {
 /// on-disk idempotency cache.
 fn redact_idempotency_secrets(command_name: &str, value: &Value) -> Value {
     let mut cloned = value.clone();
-    redact_value_recursive(&mut cloned, command_name == "psbt sign");
+    let redact_signed = matches!(
+        command_name,
+        "psbt sign" | "psbt sign-batch" | "sale authorize"
+    );
+    redact_value_recursive(&mut cloned, redact_signed);
     cloned
 }
 
@@ -1057,6 +1069,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<crate::output::CommandOutput, 
         Command::Mcp(args) => Box::pin(crate::mcp::run(cli, args)).await,
         Command::Tx(args) => crate::commands::tx::run(cli, args).await,
         Command::Psbt(args) => Box::pin(crate::commands::psbt::run(cli, args)).await,
+        Command::Sale(args) => Box::pin(crate::commands::sale::run(cli, args)).await,
         #[cfg(feature = "linked-agents")]
         Command::Intent(args) => crate::commands::intent::run(cli, args).await,
         #[cfg(feature = "linked-agents")]
@@ -1110,7 +1123,12 @@ pub(crate) fn needs_lock(command: &Command) -> bool {
             &args.action,
             crate::cli::PsbtAction::Create { .. }
                 | crate::cli::PsbtAction::Sign { .. }
+                | crate::cli::PsbtAction::SignBatch { dry_run: false, .. }
                 | crate::cli::PsbtAction::Broadcast { .. }
+        ),
+        Command::Sale(args) => matches!(
+            &args.action,
+            crate::cli::SaleAction::Authorize { dry_run: false, .. }
         ),
         Command::Rune(args) => matches!(&args.action, crate::cli::RuneAction::Send { .. }),
         Command::Account(args) => matches!(&args.action, crate::cli::AccountAction::Use { .. }),
@@ -1298,6 +1316,23 @@ mod tests {
         assert!(!needs_lock(&parse(&["tx", "list"])));
         assert!(!needs_lock(&parse(&["inscription", "list"])));
         assert!(!needs_lock(&parse(&["psbt", "analyze", "--psbt", "abc"])));
+        assert!(!needs_lock(&parse(&[
+            "psbt",
+            "sign-batch",
+            "--batch",
+            "[]",
+            "--dry-run"
+        ])));
+        assert!(!needs_lock(&parse(&["sale", "review", "--psbt", "abc"])));
+        assert!(!needs_lock(&parse(&[
+            "sale",
+            "authorize",
+            "--psbt",
+            "abc",
+            "--min-proceeds-sats",
+            "1000",
+            "--dry-run"
+        ])));
         assert!(!needs_lock(&parse(&["wallet", "info"])));
         assert!(!needs_lock(&parse(&["wallet", "reveal-mnemonic"])));
         assert!(!needs_lock(&parse(&["address", "taproot"])));
@@ -1332,6 +1367,15 @@ mod tests {
             "1.5"
         ])));
         assert!(needs_lock(&parse(&["psbt", "sign", "--psbt", "abc"])));
+        assert!(needs_lock(&parse(&["psbt", "sign-batch", "--batch", "[]"])));
+        assert!(needs_lock(&parse(&[
+            "sale",
+            "authorize",
+            "--psbt",
+            "abc",
+            "--min-proceeds-sats",
+            "1000"
+        ])));
         assert!(needs_lock(&parse(&["psbt", "broadcast", "--psbt", "abc"])));
         assert!(needs_lock(&parse(&[
             "rune",
@@ -1367,6 +1411,33 @@ mod tests {
         let redacted_sign = redact_idempotency_secrets("psbt sign", &sign_val);
         assert_eq!(redacted_sign["psbt"], "<redacted from idempotency cache>");
         assert_eq!(redacted_sign["psbt_sha256"], "deadbeef");
+
+        let batch_val = json!({
+            "entries": [
+                { "id": "a", "psbt": "cHNidP8signedA", "psbt_sha256": "aaa" },
+                { "id": "b", "psbt": "cHNidP8signedB", "psbt_sha256": "bbb" }
+            ],
+            "request_sha256": "ccc"
+        });
+        let redacted_batch = redact_idempotency_secrets("psbt sign-batch", &batch_val);
+        assert_eq!(
+            redacted_batch["entries"][0]["psbt"],
+            "<redacted from idempotency cache>"
+        );
+        assert_eq!(
+            redacted_batch["entries"][1]["psbt"],
+            "<redacted from idempotency cache>"
+        );
+        assert_eq!(redacted_batch["entries"][0]["psbt_sha256"], "aaa");
+
+        let sale_val = json!({
+            "psbt": "cHNidP8signedSale",
+            "psbt_sha256": "ddd",
+            "minimum_proceeds_sats": 100_000
+        });
+        let redacted_sale = redact_idempotency_secrets("sale authorize", &sale_val);
+        assert_eq!(redacted_sale["psbt"], "<redacted from idempotency cache>");
+        assert_eq!(redacted_sale["psbt_sha256"], "ddd");
     }
 
     #[test]

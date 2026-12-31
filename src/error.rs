@@ -201,8 +201,17 @@ impl AppError {
             }
             Self::InsufficientFunds(_) => "insufficient_funds".to_string(),
             Self::Policy(msg) => {
-                if msg.to_ascii_lowercase().contains("spending policy") {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("spending policy") {
                     "spending_policy_blocked".to_string()
+                } else if lower.contains("sale asset mismatch") {
+                    "sale_asset_mismatch".to_string()
+                } else if lower.contains("sale proceeds below minimum") {
+                    "sale_proceeds_below_minimum".to_string()
+                } else if lower.contains("sale lockbox unsafe") {
+                    "sale_lockbox_unsafe".to_string()
+                } else if lower.contains("sale disposal acknowledgment") {
+                    "sale_ack_required".to_string()
                 } else {
                     "policy_blocked".to_string()
                 }

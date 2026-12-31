@@ -289,9 +289,9 @@ fn classify_command_mutability(name: &str) -> (bool, bool) {
     match name {
         "setup" | "config set" | "config unset" => (true, false),
         "wallet init" | "wallet import" | "wallet migrate" | "sync chain" | "sync ordinals"
-        | "psbt create" | "psbt sign" | "psbt broadcast" | "rune send" | "account use"
-        | "snapshot save" | "snapshot restore" | "scenario mine" | "scenario fund"
-        | "scenario reset" => (true, true),
+        | "psbt create" | "psbt sign" | "psbt sign-batch" | "psbt broadcast" | "sale authorize"
+        | "rune send" | "account use" | "snapshot save" | "snapshot restore" | "scenario mine"
+        | "scenario fund" | "scenario reset" => (true, true),
         // `address taproot`/`payment` are read-only unless `--new` is passed.
         _ => (false, false),
     }

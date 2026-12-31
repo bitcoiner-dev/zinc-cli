@@ -1,6 +1,6 @@
 # Agent Playbooks
 
-Reference operational workflows for AI agents running `zinc-cli` v0.5.0 in `--agent` mode.
+Reference operational workflows for AI agents running `zinc-cli` v0.6.0 in `--agent` mode.
 
 Configure credentials once per shell/session (choose one):
 
@@ -117,7 +117,55 @@ Checks:
 - Decimal `--amount` values (containing `.`) are scaled by exact Rune divisibility; integers without `.` are treated as raw `u128` base units.
 - Verify `fee_sats`, `postage_sats`, `safe_to_send`, and `policy_reasons` in the `rune send` response before signing.
 
-## 5) BIP-322 Ownership Proof & Offline Verification
+## 5) Verified Partial-Sighash Sale Authorization (`0x83` / `0x81`)
+
+Goal: Authorize a marketplace Rune or inscription listing (Taproot key-path or confirmed 2-of-2 Taproot lockbox script-path) without weakening ordinary `psbt sign`.
+
+```bash
+# 1. Inspect Core-verified carrier assets, net proceeds, and lockbox safety (read-only)
+zinc-cli --agent sale review --psbt-file /tmp/listing.psbt
+
+# 2. Dry-run sale authorization against explicit asset manifest and proceeds floor
+zinc-cli --agent sale authorize \
+  --psbt-file /tmp/listing.psbt \
+  --min-proceeds-sats 100000 \
+  --dispose-rune 840000:1=1000 \
+  --ack-carrier-disposal \
+  --dry-run
+
+# 3. Sign (emits 65-byte tap_key_sig or tap_script_sig ending in 0x83)
+zinc-cli --agent --idempotency-key sale-auth-001 sale authorize \
+  --psbt-file /tmp/listing.psbt \
+  --min-proceeds-sats 100000 \
+  --dispose-rune 840000:1=1000 \
+  --ack-carrier-disposal \
+  --out-file /tmp/listing.signed.psbt
+```
+
+Checks:
+- Confirm `lockbox.is_script_path == false`, or for 2-of-2 lockboxes confirm `lockbox.internal_key_owned_by_wallet == true` and `lockbox.script_tree_fully_disclosed == true` (zero opaque sibling hashes).
+- Verify `minimum_proceeds_sats >= --min-proceeds-sats` and every entry in `authorized_inputs[0].runes` / `inscriptions` matches your intended manifest.
+- Stop and report to the operator on exit `14` (`sale_asset_mismatch`, `sale_proceeds_below_minimum`, `sale_lockbox_unsafe`, `sale_ack_required`, `spending_policy_blocked`).
+
+## 6) Atomic Batch PSBT Signing (`psbt sign-batch`)
+
+Goal: Sign 1–16 PSBTs under a single unlock and single live reconciliation so multi-transaction flows avoid repeated KDF/sync overhead and never partially sign if one PSBT is unsafe.
+
+```bash
+# Dry-run preflight across all entries
+zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --dry-run
+
+# Atomic sign
+zinc-cli --agent --idempotency-key batch-001 psbt sign-batch \
+  --batch-file /tmp/batch.json \
+  --out-file /tmp/batch.signed.json
+```
+
+Checks:
+- Confirm every entry in `entries` has `safe_to_send: true` and log `request_sha256` plus each entry's `psbt_sha256`.
+- If any single entry fails `SpendingPolicy`, strict Shield, or `zinc-core` batch preflight, zero entries are signed.
+
+## 7) BIP-322 Ownership Proof & Offline Verification
 
 Goal: Prove ownership of a wallet address or verify a counterparty's proof offline.
 
@@ -138,7 +186,7 @@ Checks:
 - Verify `valid: true` and confirm `address`, `network`, `scheme`, and `format` match expectations.
 - Preserve exact whitespace in `--message`; `zinc-cli` never trims signed or verified messages.
 
-## 6) Fund Account 1 from Account 0 (Dual Scheme)
+## 8) Fund Account 1 from Account 0 (Dual Scheme)
 
 Goal: Move BTC between accounts without touching Taproot inscriptions/Runes.
 
@@ -158,7 +206,7 @@ Verification:
 - `tx list` reflects the transfer on both accounts after `sync chain`
 - account 1 balance increases by at least the send amount and no inscription/Rune burn warnings appear
 
-## 7) Upgrading Legacy v1/v2 Profiles
+## 9) Upgrading Legacy v1/v2 Profiles
 
 Goal: Detect and migrate a legacy password vault cleanly.
 
@@ -171,7 +219,7 @@ zinc-cli --agent wallet info
 
 Verify `version: 3` and `vault_mode` (`password_kek`, `key_env`, or `key_file`) in `wallet info`.
 
-## 8) Reliability, Correlation, and Structured Error Recovery
+## 10) Reliability, Correlation, and Structured Error Recovery
 
 Chain multi-step runs with a shared correlation ID and structured stderr logs:
 
@@ -190,7 +238,7 @@ Error handling rules:
 - Retry ONLY when `error.retryable == true` (for example, `network_timeout`, `ord_index_lag`, `ord_rate_limited`, `profile_locked`). Wait `retry_after_secs` when present, and reuse `--idempotency-key` on supported mutating commands (idempotency keys use SHA-256 request fingerprinting and automatically redact `phrase`, `words`, `wallet_phrase`, `mnemonic`, and raw signed `psbt` before persisting).
 - Never retry blindly on `retryable: false` (`invalid_input`, `auth_failed`, `insufficient_funds`, `policy_blocked`, `spending_policy_blocked`, `capability_missing`, `profile_network_mismatch`, `esplora_conflict`). Surface `error.hint` to the operator.
 
-## 9) Process-Isolated MCP Deployment (`--features mcp`)
+## 11) Process-Isolated MCP Deployment (`--features mcp`)
 
 Goal: Give an LLM agent tool access without exposing the vault key or wallet profile files to the agent's OS user.
 

@@ -261,7 +261,7 @@ fn mcp_serve_stdio_jsonrpc_lifecycle_and_tools() {
     let tools = responses[2]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 19, "expected 19 MCP tools");
+    assert_eq!(tools.len(), 22, "expected 22 MCP tools");
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "wallet_info",

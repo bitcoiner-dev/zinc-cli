@@ -9,8 +9,8 @@
 use crate::cli::{
     AddressArgs, AddressKind, Cli, Command, InscriptionAction, InscriptionArgs, McpAction, McpArgs,
     MessageAction, MessageArgs, MessageProofFormatArg, PolicyAction, PolicyArgs, PolicyMode,
-    PsbtAction, PsbtArgs, RuneAction, RuneArgs, SyncArgs, SyncTarget, TxAction, TxArgs, UtxoAction,
-    UtxoArgs, WalletAction, WalletArgs,
+    PsbtAction, PsbtArgs, RuneAction, RuneArgs, SaleAction, SaleArgs, SyncArgs, SyncTarget,
+    TxAction, TxArgs, UtxoAction, UtxoArgs, WalletAction, WalletArgs,
 };
 use crate::error::AppError;
 use crate::output::{AgentPresenter, CommandOutput, Presenter};
@@ -330,6 +330,48 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                 dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
             },
         }),
+        "psbt_sign_batch" => {
+            let entries_val = args
+                .get("entries")
+                .ok_or_else(|| "missing required parameter 'entries'".to_string())?;
+            let batch_json = serde_json::to_string(&json!({ "entries": entries_val }))
+                .map_err(|e| format!("invalid entries payload: {e}"))?;
+            Command::Psbt(PsbtArgs {
+                action: PsbtAction::SignBatch {
+                    batch: Some(batch_json),
+                    batch_file: None,
+                    batch_stdin: false,
+                    out_file: None,
+                    dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
+                },
+            })
+        }
+        "sale_review" => Command::Sale(SaleArgs {
+            action: SaleAction::Review {
+                psbt: Some(req_str(args, "psbt")?),
+                psbt_file: None,
+                psbt_stdin: false,
+                parent_psbt: opt_str(args, "parent_psbt")?,
+                parent_psbt_file: None,
+                sighash: opt_u8(args, "sighash")?,
+            },
+        }),
+        "sale_authorize" => Command::Sale(SaleArgs {
+            action: SaleAction::Authorize {
+                psbt: Some(req_str(args, "psbt")?),
+                psbt_file: None,
+                psbt_stdin: false,
+                parent_psbt: opt_str(args, "parent_psbt")?,
+                parent_psbt_file: None,
+                sighash: opt_u8(args, "sighash")?,
+                min_proceeds_sats: opt_u64(args, "min_proceeds_sats")?,
+                dispose_rune: opt_string_vec(args, "dispose_runes")?,
+                dispose_inscription: opt_string_vec(args, "dispose_inscriptions")?,
+                ack_carrier_disposal: opt_bool(args, "ack_carrier_disposal")?.unwrap_or(false),
+                out_file: None,
+                dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
+            },
+        }),
         "rune_send" => Command::Rune(RuneArgs {
             action: RuneAction::Send {
                 rune: req_str(args, "rune")?,
@@ -442,6 +484,31 @@ fn opt_u8(args: &Value, key: &str) -> Result<Option<u8>, String> {
                 .map(Some)
                 .map_err(|_| format!("argument '{key}' overflows u8"))
         }
+    }
+}
+
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("argument '{key}' must be an unsigned integer"))
+            .map(Some),
+    }
+}
+
+fn opt_string_vec(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .ok_or_else(|| format!("argument '{key}' must be an array of strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("argument '{key}' must be an array of strings")),
     }
 }
 
@@ -664,6 +731,71 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "psbt_sign_batch",
+            "Sign a batch of 1-16 base64 PSBTs atomically under one unlock, live Ord reconciliation, strict Shield, and SpendingPolicy.",
+            json!({
+                "type": "object",
+                "required": ["entries"],
+                "properties": {
+                    "profile": { "type": "string" },
+                    "entries": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "psbt"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "psbt": { "type": "string" },
+                                "sign_inputs": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                                "sighash": { "type": "integer", "minimum": 0, "maximum": 255 },
+                                "finalize": { "type": "boolean" }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "dry_run": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "sale_review",
+            "Review a carrier-disposal sale PSBT (key-path or 2-of-2 Taproot lockbox) via Core SignatureAuthorization without signing.",
+            json!({
+                "type": "object",
+                "required": ["psbt"],
+                "properties": {
+                    "profile": { "type": "string" },
+                    "psbt": { "type": "string" },
+                    "parent_psbt": { "type": "string" },
+                    "sighash": { "type": "integer", "enum": [129, 131] }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "sale_authorize",
+            "Authorize explicit carrier disposal (0x83/0x81) for verified Rune/Inscription listings or 2-of-2 Taproot lockboxes.",
+            json!({
+                "type": "object",
+                "required": ["psbt"],
+                "properties": {
+                    "profile": { "type": "string" },
+                    "psbt": { "type": "string" },
+                    "parent_psbt": { "type": "string" },
+                    "sighash": { "type": "integer", "enum": [129, 131] },
+                    "min_proceeds_sats": { "type": "integer", "minimum": 1 },
+                    "dispose_runes": { "type": "array", "items": { "type": "string" } },
+                    "dispose_inscriptions": { "type": "array", "items": { "type": "string" } },
+                    "ack_carrier_disposal": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "rune_send",
             "Build an audited Rune transfer PSBT after live Ord reconciliation, SpendingPolicy, and Shield checks.",
             json!({
@@ -791,7 +923,7 @@ mod tests {
             .await
             .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 22);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for required in [
             "wallet_info",

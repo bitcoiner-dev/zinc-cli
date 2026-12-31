@@ -241,6 +241,32 @@ pub enum CommandOutput {
         postage_sats: u64,
         intent: Value,
     },
+    PsbtSignBatch {
+        entries: Value,
+        dry_run: bool,
+        request_sha256: String,
+    },
+    SaleAuthorize {
+        psbt: String,
+        psbt_sha256: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_psbt: Option<String>,
+        dry_run: bool,
+        review_id: String,
+        request_sha256: String,
+        unsigned_txid: String,
+        sighash: u8,
+        minimum_proceeds_sats: u64,
+        committed_owned_payment_sats: u64,
+        carrier_value_sats: u64,
+        asset_set_verified: bool,
+        future_fee_verified: bool,
+        asset_destination_verified: bool,
+        payment_exclusivity: String,
+        authorized_inputs: Value,
+        lockbox: Value,
+        analysis: Value,
+    },
     MessageSign {
         address: String,
         message: String,
@@ -1535,6 +1561,84 @@ impl Presenter for HumanPresenter {
                     psbt_sha256
                 ));
                 out.push_str(&format!("  {:<12} {}\n", style("TxID").dim(), txid));
+                out
+            }
+            CommandOutput::PsbtSignBatch {
+                entries,
+                dry_run,
+                request_sha256,
+            } => {
+                let count = entries.as_array().map_or(0, Vec::len);
+                let title = if *dry_run {
+                    format!("PSBT Batch Preview (dry-run, {count} entries)")
+                } else {
+                    format!("PSBT Batch Signed ({count} entries)")
+                };
+                let mut out = format!("{}  {}\n", style("✓").green().bold(), title);
+                out.push_str(&format!(
+                    "  {:<16} {}\n",
+                    style("Request SHA-256").dim(),
+                    request_sha256
+                ));
+                if let Some(items) = entries.as_array() {
+                    for item in items {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or("-");
+                        let sha = item
+                            .get("psbt_sha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        out.push_str(&format!("  - {id}: {sha}\n"));
+                    }
+                }
+                out
+            }
+            CommandOutput::SaleAuthorize {
+                psbt,
+                psbt_sha256,
+                dry_run,
+                sighash,
+                minimum_proceeds_sats,
+                committed_owned_payment_sats,
+                carrier_value_sats,
+                payment_exclusivity,
+                ..
+            } => {
+                let title = if *dry_run {
+                    "Sale Authorization Review (dry-run)"
+                } else {
+                    "Sale Carrier Disposal Authorized"
+                };
+                let mut out = format!("{}  {}\n", style("✓").green().bold(), title);
+                out.push_str(&format!(
+                    "  {:<18} 0x{sighash:02x} ({sighash})\n",
+                    style("Sighash").dim()
+                ));
+                out.push_str(&format!(
+                    "  {:<18} {} sats\n",
+                    style("Carrier Value").dim(),
+                    carrier_value_sats
+                ));
+                out.push_str(&format!(
+                    "  {:<18} {} sats\n",
+                    style("Committed Payout").dim(),
+                    committed_owned_payment_sats
+                ));
+                out.push_str(&format!(
+                    "  {:<18} {} sats\n",
+                    style("Minimum Proceeds").dim(),
+                    minimum_proceeds_sats
+                ));
+                out.push_str(&format!(
+                    "  {:<18} {}\n",
+                    style("Exclusivity").dim(),
+                    payment_exclusivity
+                ));
+                out.push_str(&format!(
+                    "  {:<18} {}\n",
+                    style("SHA-256").dim(),
+                    psbt_sha256
+                ));
+                out.push_str(&format!("  {:<18} {}\n", style("PSBT").dim(), psbt));
                 out
             }
             CommandOutput::SyncChain { events } => {

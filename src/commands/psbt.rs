@@ -7,10 +7,46 @@ use crate::wallet_service::{map_wallet_error, map_zinc_error, sync_and_reconcile
 use crate::{load_wallet_session, persist_wallet_session, service_config};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::Duration;
 use zinc_core::ordinals::shield::{AnalysisResult, WarningLevel};
+use zinc_core::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
 use zinc_core::{CreatePsbtRequest, SignOptions, ZincWallet};
+
+const MAX_BATCH_INPUT_BYTES: usize = 512 * 1024;
+const MAX_BATCH_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliBatchEntryInput {
+    id: String,
+    psbt: String,
+    #[serde(default)]
+    sign_inputs: Option<Vec<usize>>,
+    #[serde(default)]
+    sighash: Option<u8>,
+    #[serde(default)]
+    finalize: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum CliBatchPayload {
+    Array(Vec<CliBatchEntryInput>),
+    Object { entries: Vec<CliBatchEntryInput> },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PsbtSignBatchEntryOutput {
+    pub id: String,
+    pub psbt: String,
+    pub psbt_sha256: String,
+    pub safe_to_send: bool,
+    pub inscription_risk: String,
+    pub policy_reasons: Vec<String>,
+}
 
 pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> {
     let psbt_stdin = match &args.action {
@@ -18,10 +54,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
         PsbtAction::Analyze { psbt_stdin, .. }
         | PsbtAction::Sign { psbt_stdin, .. }
         | PsbtAction::Broadcast { psbt_stdin, .. } => *psbt_stdin,
+        PsbtAction::SignBatch { batch_stdin, .. } => *batch_stdin,
     };
     if cli.password_stdin && psbt_stdin {
         return Err(AppError::Invalid(
-            "--password-stdin cannot be combined with --psbt-stdin".to_string(),
+            "--password-stdin cannot be combined with --psbt-stdin or --batch-stdin".to_string(),
         ));
     }
 
@@ -205,6 +242,144 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 analysis,
             })
         }
+        PsbtAction::SignBatch {
+            batch,
+            batch_file,
+            batch_stdin,
+            out_file,
+            dry_run,
+        } => {
+            let raw_json =
+                resolve_batch_json_source(batch.as_deref(), batch_file.as_deref(), *batch_stdin)?;
+            let entries = parse_cli_batch_entries(&raw_json)?;
+
+            let mut session = load_wallet_session(cli)?;
+            session.require_seed_mode()?;
+            sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
+                .await?;
+
+            let svc = service_config(cli);
+            let mut batch_entries = Vec::with_capacity(entries.len());
+            let mut policy_by_id = Vec::with_capacity(entries.len());
+
+            for item in &entries {
+                if item.id.trim().is_empty()
+                    || item.id.len() > 64
+                    || !item
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                {
+                    return Err(AppError::Invalid(format!(
+                        "invalid batch entry id '{}' (1-64 ASCII letters/digits/_/-)",
+                        item.id
+                    )));
+                }
+                let scope = item.sign_inputs.as_deref().filter(|v| !v.is_empty());
+                let (_, typed_analysis, policy) =
+                    analyze_psbt_with_typed_policy_for_inputs(&session.wallet, &item.psbt, scope)?;
+                enforce_policy_for_analysis(
+                    &svc,
+                    session.profile.network,
+                    &typed_analysis,
+                    false,
+                    None,
+                    false,
+                )?;
+                enforce_policy_mode(cli, &policy)?;
+                policy_by_id.push((item.id.clone(), item.psbt.clone(), policy));
+                batch_entries.push(PsbtSigningEntryV1 {
+                    id: item.id.clone(),
+                    psbt: item.psbt.trim().to_string(),
+                    encoding: "base64".to_string(),
+                    options: SignOptions {
+                        sign_inputs: item.sign_inputs.clone(),
+                        signing_addresses: None,
+                        sighash: item.sighash,
+                        finalize: item.finalize,
+                    },
+                    operations: None,
+                    caption: None,
+                    purchase: None,
+                    sale: None,
+                    parent_evidence: None,
+                });
+            }
+
+            let mut batch_req = PsbtBatchRequestV1 {
+                version: 1,
+                entries: batch_entries,
+                review: None,
+            };
+            let plan = session
+                .wallet
+                .preflight_psbt_batch_plan(&batch_req)
+                .map_err(map_wallet_error)?;
+
+            if *dry_run {
+                let preview_entries: Vec<PsbtSignBatchEntryOutput> = policy_by_id
+                    .into_iter()
+                    .map(|(id, psbt, policy)| {
+                        let psbt_sha256 = compute_psbt_sha256(&psbt);
+                        PsbtSignBatchEntryOutput {
+                            id,
+                            psbt,
+                            psbt_sha256,
+                            safe_to_send: policy.safe_to_send,
+                            inscription_risk: policy.inscription_risk.to_string(),
+                            policy_reasons: policy.policy_reasons,
+                        }
+                    })
+                    .collect();
+                return Ok(CommandOutput::PsbtSignBatch {
+                    entries: serde_json::to_value(&preview_entries).map_err(|e| {
+                        AppError::Internal(format!("failed to serialize batch preview: {e}"))
+                    })?,
+                    dry_run: true,
+                    request_sha256: plan.request_sha256,
+                });
+            }
+
+            batch_req.review = Some(plan.review_binding());
+            let signed_entries = session
+                .wallet
+                .sign_psbt_batch(&batch_req)
+                .map_err(map_wallet_error)?;
+
+            let mut output_entries = Vec::with_capacity(signed_entries.len());
+            for (signed, (_, _, policy)) in signed_entries.into_iter().zip(policy_by_id) {
+                let psbt_sha256 = compute_psbt_sha256(&signed.psbt);
+                output_entries.push(PsbtSignBatchEntryOutput {
+                    id: signed.id,
+                    psbt: signed.psbt,
+                    psbt_sha256,
+                    safe_to_send: policy.safe_to_send,
+                    inscription_risk: policy.inscription_risk.to_string(),
+                    policy_reasons: policy.policy_reasons,
+                });
+            }
+
+            let entries_value = serde_json::to_value(&output_entries).map_err(|e| {
+                AppError::Internal(format!("failed to serialize signed batch: {e}"))
+            })?;
+            if let Some(path) = out_file {
+                let pretty = serde_json::to_string_pretty(&json!({
+                    "entries": &entries_value,
+                    "request_sha256": &plan.request_sha256
+                }))
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to format batch output file: {e}"))
+                })?;
+                maybe_write_text(Some(&path.display().to_string()), &pretty)?;
+            }
+            persist_wallet_session(&mut session)?;
+
+            Ok(CommandOutput::PsbtSignBatch {
+                entries: entries_value,
+                dry_run: false,
+                request_sha256: plan.request_sha256,
+            })
+        }
         PsbtAction::Broadcast {
             psbt,
             psbt_file,
@@ -278,6 +453,81 @@ pub(crate) fn compute_psbt_sha256(psbt_base64: &str) -> String {
         Ok(bytes) => sha256_hex(&bytes),
         Err(_) => sha256_hex(trimmed.as_bytes()),
     }
+}
+
+fn resolve_batch_json_source(
+    inline: Option<&str>,
+    file: Option<&std::path::Path>,
+    from_stdin: bool,
+) -> Result<String, AppError> {
+    let count =
+        usize::from(inline.is_some()) + usize::from(file.is_some()) + usize::from(from_stdin);
+    if count != 1 {
+        return Err(AppError::Invalid(
+            "specify exactly one of --batch, --batch-file, or --batch-stdin".to_string(),
+        ));
+    }
+    if let Some(raw) = inline {
+        if raw.len() > MAX_BATCH_INPUT_BYTES {
+            return Err(AppError::Invalid(format!(
+                "batch JSON exceeds maximum size of {MAX_BATCH_INPUT_BYTES} bytes"
+            )));
+        }
+        return Ok(raw.to_string());
+    }
+    if let Some(path) = file {
+        let data = std::fs::read_to_string(path).map_err(|e| {
+            AppError::Config(format!("failed to read batch file {}: {e}", path.display()))
+        })?;
+        if data.len() > MAX_BATCH_INPUT_BYTES {
+            return Err(AppError::Invalid(format!(
+                "batch file exceeds maximum size of {MAX_BATCH_INPUT_BYTES} bytes"
+            )));
+        }
+        return Ok(data);
+    }
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take((MAX_BATCH_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| AppError::Invalid(format!("failed to read batch JSON from stdin: {e}")))?;
+    if raw.len() > MAX_BATCH_INPUT_BYTES {
+        return Err(AppError::Invalid(format!(
+            "batch JSON from stdin exceeds maximum size of {MAX_BATCH_INPUT_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|e| AppError::Invalid(format!("batch JSON from stdin is not valid UTF-8: {e}")))?;
+    if text.trim().is_empty() {
+        return Err(AppError::Invalid(
+            "batch JSON from stdin is empty".to_string(),
+        ));
+    }
+    Ok(text)
+}
+
+fn parse_cli_batch_entries(raw_json: &str) -> Result<Vec<CliBatchEntryInput>, AppError> {
+    let payload: CliBatchPayload = serde_json::from_str(raw_json)
+        .map_err(|e| AppError::Invalid(format!("invalid batch JSON: {e}")))?;
+    let entries = match payload {
+        CliBatchPayload::Array(v) | CliBatchPayload::Object { entries: v } => v,
+    };
+    if entries.is_empty() || entries.len() > MAX_BATCH_ENTRIES {
+        return Err(AppError::Invalid(format!(
+            "batch must contain between 1 and {MAX_BATCH_ENTRIES} entries (got {})",
+            entries.len()
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if !seen.insert(entry.id.as_str()) {
+            return Err(AppError::Invalid(format!(
+                "duplicate batch entry id '{}'",
+                entry.id
+            )));
+        }
+    }
+    Ok(entries)
 }
 
 fn extract_psbt_txid(psbt_base64: &str) -> Result<String, AppError> {

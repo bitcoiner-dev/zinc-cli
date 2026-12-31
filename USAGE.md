@@ -1,6 +1,6 @@
 # zinc-cli Usage (Human + Agent)
 
-This guide is task-oriented for `zinc-cli` v0.5.0. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
+This guide is task-oriented for `zinc-cli` v0.6.0. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
 
 ## 1) Command Shape & Global Flags
 
@@ -15,7 +15,7 @@ Global flags:
 - `--agent` machine-readable JSON output mode (defaults `--policy-mode` to `strict` and enables ASCII mode)
 - `--yes` skip confirmation prompts
 - `--password-env <ENV_NAME>` environment variable holding wallet password (default: `ZINC_WALLET_PASSWORD`)
-- `--password-stdin` read wallet password from stdin (mutually exclusive with `--psbt-stdin` and `--passphrase-stdin`)
+- `--password-stdin` read wallet password from stdin (mutually exclusive with `--psbt-stdin`, `--batch-stdin`, `--message-stdin`, and `--passphrase-stdin`)
 - `--vault-key-env <ENV_NAME>` environment variable holding a 32-byte (64-hex-char) v3 vault DEK (default when no password source is set: `ZINC_WALLET_KEY`)
 - `--vault-key-file <PATH>` path to a `0600` file holding a 32-byte (64-hex-char) v3 vault DEK (created on init/import if missing)
 - `--reveal` include mnemonic fields in `--agent` output and on `wallet import`
@@ -214,8 +214,59 @@ zinc-cli --agent psbt broadcast --psbt-file /tmp/send.signed.psbt
 
 Rules:
 - For `psbt analyze|sign|broadcast`, provide exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin`.
-- `--password-stdin` cannot be combined with `--psbt-stdin`.
+- `--password-stdin` cannot be combined with `--psbt-stdin` or `--batch-stdin`.
 - `--fee-rate` supports fractional `sat/vB` values (`f64`).
+
+### Atomic Batch Signing (`psbt sign-batch`)
+
+Sign 1–16 PSBTs atomically under a single vault unlock and single live Esplora/Ord sync:
+
+```bash
+# Batch JSON: array of entries (or { "entries": [...] })
+cat <<'EOF' > /tmp/batch.json
+[
+  { "id": "tx-1", "psbt": "<base64-psbt-1>", "sign_inputs": [0], "finalize": true },
+  { "id": "tx-2", "psbt": "<base64-psbt-2>", "sign_inputs": [0], "finalize": false }
+]
+EOF
+
+zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --dry-run
+zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --out-file /tmp/batch.signed.json
+```
+
+If any entry violates `SpendingPolicy`, Ordinal/Rune Shield strict mode, or `zinc-core` batch preflight, the command aborts atomically and signs zero entries.
+
+## 5b) Verified Sale Authorization (`sale review` & `sale authorize`)
+
+Ordinary `psbt sign` and `--policy-mode strict` remain strictly `ALL/DEFAULT` for wallet-signed inputs. For verified partial-sighash (`0x83` `SIGHASH_SINGLE|ANYONECANPAY` or `0x81` `SIGHASH_ALL|ANYONECANPAY`) Rune or inscription listings—both Taproot key-path and confirmed 2-of-2 Taproot lockbox script-path—use `sale review` and `sale authorize`:
+
+```bash
+# 1. Review Core-verified carrier assets, committed proceeds, and lockbox safety (read-only)
+zinc-cli --agent sale review --psbt-file /tmp/listing.psbt
+
+# 2. Preview authorization without signing
+zinc-cli --agent sale authorize \
+  --psbt-file /tmp/listing.psbt \
+  --min-proceeds-sats 100000 \
+  --dispose-rune 840000:1=1000 \
+  --ack-carrier-disposal \
+  --dry-run
+
+# 3. Authorize and write signed PSBT (65-byte tap_key_sig or tap_script_sig ending in 0x83)
+zinc-cli --agent sale authorize \
+  --psbt-file /tmp/listing.psbt \
+  --min-proceeds-sats 100000 \
+  --dispose-rune 840000:1=1000 \
+  --ack-carrier-disposal \
+  --out-file /tmp/listing.signed.psbt
+```
+
+Guardrails enforced on `sale authorize`:
+- `--min-proceeds-sats <u64>` is required and compared against Core-verified minimum net proceeds (`committed_owned_payment_sats - carrier_value_sats`).
+- `--dispose-rune <block:tx>=<raw_u128>` and `--dispose-inscription <id>` must match the exact set of Runes and inscriptions verified on the carrier input.
+- `--ack-carrier-disposal` is required on non-dry-run signing.
+- On Taproot script-path (2-of-2 lockbox) listings, `tap_internal_key` must belong to the active wallet (preserving unilateral key-path cancellation) and every leaf in the Taproot script tree must be disclosed (zero opaque sibling hashes).
+- Enforces `SpendingPolicy.allow_sale_authorization` and `SpendingPolicy.min_sale_proceeds_sats` (cannot be bypassed by `--policy-mode warn`).
 
 ## 6) Audited Rune Transfers
 
@@ -286,6 +337,8 @@ Create `<data_dir>/policy.json` (user guardrail) and/or root-owned `/etc/zinc-cl
   "max_fee_rate_sat_vb": 25.0,
   "allow_broadcast": true,
   "allow_protected_assets": false,
+  "allow_sale_authorization": false,
+  "min_sale_proceeds_sats": 50000,
   "allowed_networks": ["signet", "regtest"],
   "allowed_recipients": ["tb1q..."]
 }
@@ -298,8 +351,9 @@ zinc-cli --agent policy show
 ```
 
 Enforcement rules:
-- When both user and system policies exist, `zinc-cli` merges them by taking the **strictest** bound for every field (minimum numeric caps, logical AND for booleans, set intersection for allowlists).
-- Enforced unconditionally on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`.
+- When both user and system policies exist, `zinc-cli` merges them by taking the **strictest** bound for every field (minimum numeric caps, maximum `min_sale_proceeds_sats` floor, logical AND for booleans, set intersection for allowlists).
+- Enforced unconditionally on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`.
+- If `allow_sale_authorization` is omitted and `allow_protected_assets` is `false`, `sale authorize` is blocked by default; set `allow_sale_authorization: true` explicitly to allow verified sales while keeping ordinary protected-asset spends blocked.
 - `--policy-mode warn` **never** bypasses `SpendingPolicy` (violations fail with exit code `14`, `code: "spending_policy_blocked"`).
 - **Threat model:** `<data_dir>/policy.json` protects against accidental LLM mistakes, whereas an adversarial boundary requires root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
 
@@ -314,7 +368,7 @@ zinc-cli --profile bot-a --vault-key-file /var/lib/zinc/bot-a.key mcp serve
 
 Properties:
 - Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
-- Exposes 19 tools: `wallet_info`, `balance`, `utxo_list`, `inscription_list`, `rune_list`, `address_taproot`, `address_payment`, `sync_chain`, `sync_ordinals`, `tx_list`, `psbt_create`, `psbt_analyze`, `psbt_sign`, `psbt_broadcast`, `rune_send`, `message_sign`, `message_verify`, `policy_show`, `doctor`.
+- Exposes 22 tools: `wallet_info`, `balance`, `utxo_list`, `inscription_list`, `rune_list`, `address_taproot`, `address_payment`, `sync_chain`, `sync_ordinals`, `tx_list`, `psbt_create`, `psbt_analyze`, `psbt_sign`, `psbt_sign_batch`, `psbt_broadcast`, `sale_review`, `sale_authorize`, `rune_send`, `message_sign`, `message_verify`, `policy_show`, `doctor`.
 - Forces `agent = true`, `yes = true`, `ascii = true`, and `PolicyMode::Strict` on every call, while enforcing `SpendingPolicy` and `ProfileLock`.
 - Writes only JSON-RPC 2.0 frames to `stdout` (diagnostics go to `stderr` only).
 

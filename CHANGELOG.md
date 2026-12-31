@@ -2,9 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-04-06
 
-- No changes yet.
+### Breaking Changes
+- Upgraded core dependency to `zinc-core = "0.17.3"` (published directly on crates.io; removed local sibling `[patch.crates-io]` override).
+- Removed experimental/hosted marketplace and TUI surfaces from the CLI:
+  - removed `listing`, `offer`, `pulse`, and `insight` command families and their flags (`--pulse-url`, `--pulse-api-token`, `ZINC_CLI_PULSE_URL`, `ZINC_CLI_PULSE_API_TOKEN`);
+  - removed `--features ui`, `dashboard`, interactive TUI/image/browser dependencies, and thumbnail toggles (`--thumb`, `--no-thumb`, `--no-images`).
+- Gated `intent` and `pair` commands behind the opt-in `--features linked-agents` Cargo feature (disabled in default builds).
+- Default network changed to `bitcoin` (mainnet) with `zincwallet.app` default Esplora/Ord endpoints (`esplora.zincwallet.app`, `ord.zincwallet.app`, signet/regtest counterparts, and `blockstream.info/testnet/api` + `testnet.ordinals.com` for testnet).
+- `--agent` mode now defaults to `--policy-mode strict` (human mode remains `warn`).
+- Existing v1/v2 password-encrypted profiles require an explicit `zinc-cli wallet migrate` to upgrade to Vault v3 (unlock attempts fail with `error.code = "vault_migration_required"` and an actionable migration hint).
+
+### Added
+- **Vault v3 & key management:**
+  - `wallet migrate` command to upgrade legacy v1/v2 password vaults to v3 (`PROFILE_VERSION = 3`).
+  - `VaultKeyEnvelope` supporting `password_kek` (Argon2id-wrapped random 256-bit DEK) and external DEK modes via `--vault-key-env` (default `ZINC_WALLET_KEY`) and `--vault-key-file` (`0600` permissions enforced/created).
+  - Dedicated random 32-byte Ord sealed-cache key (`<profile>.ordkey`, `0600`) independent of the vault DEK, enabling authenticated `sealed_ord_details_b64` caching for both Seed and Watch profiles.
+  - Optional BIP-39 passphrase support on `wallet init` and `wallet import` via `--passphrase-env` and `--passphrase-stdin` (exact bytes preserved; `has_passphrase` exposed on `wallet init|import|info`).
+- **New wallet & agent commands:**
+  - `utxo list [--limit N] [--spendable-only] [--sync]` for inspecting confirmed/unconfirmed UTXOs and cardinal vs protected asset status.
+  - `rune list [--limit N] [--sync]` and `rune send --rune <id_or_name> --to <addr> --amount <decimal_or_raw_u128> --fee-rate <f64> [--out-file <path>] [--dry-run]` with fail-closed live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield checks.
+  - `message sign` and offline `message verify` for BIP-322 simple message proofs (`bip322-simple` and `bip322-p2sh-p2wpkh`, `bare-base64` and `prefixed` formats).
+  - `schema [command...]` for runtime CLI flag/command introspection, error-code tables, and `schemars` JSON Schemas.
+  - `policy show` and declarative `SpendingPolicy` guardrails (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix), unconditionally enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`.
+- **Opt-in MCP stdio server (`--features mcp`):**
+  - `zinc-cli mcp serve` implementing newline-delimited JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) over 19 wallet tools with `agent = true`, `PolicyMode::Strict`, `SpendingPolicy`, and `ProfileLock` enforced.
+- **Simulation & introspection enhancements:**
+  - `--dry-run` on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`; `--offline` on `psbt analyze`; fractional `--fee-rate` (`f64`); `--limit` on `inscription list`.
+  - `psbt_sha256` and `dry_run` added to `psbt create|sign|broadcast` and `rune send` responses; `ord_indexed_height` and `sealed_cache_hit` added to `sync ordinals`; `vault_mode`, `has_passphrase`, and `has_sealed_ord_cache` added to `wallet info`.
+- **Structured error metadata:**
+  - Agent error envelopes now include `code`, `retryable`, optional `retry_after_secs`, and optional `hint`, with `BackendFailureV1` parsing from `zinc-core`.
+- **Supply-chain & CI hardening:**
+  - Added `SKILL.md` (open Agent Skills specification), `deny.toml`, `.cargo/audit.toml`, `.github/dependabot.yml`, and SHA-pinned GitHub Actions CI covering formatting, Clippy and tests across default / `linked-agents` / `mcp` features, MSRV 1.88, `cargo deny check`, `cargo audit --deny warnings`, and `cargo package --locked`.
+  - Tracked `Cargo.lock` in git for reproducible `--locked` builds and audits.
+
+### Changed & Fixed
+- Enforced semantic process exit codes (`0, 1, 2, 10, 11, 12, 13, 14, 15, 16`) across all JSON and human error paths.
+- Enforced strict profile name validation (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`) across profiles, snapshots, idempotency caches, `config set profile`, and `setup`.
+- Enforced strict configuration precedence (`explicit CLI > ZINC_CLI_* env > profile > global config > default`); transient `--esplora-url`/`--ord-url` overrides no longer mutate persisted profiles; conflicting `--network` on an existing profile is rejected with `code: "profile_network_mismatch"`.
+- Replaced file-existence locking with `fs2` OS advisory locks (`try_lock_exclusive`) and scoped lock acquisition strictly to mutating commands.
+- Upgraded idempotency fingerprinting to SHA-256 and redacted sensitive fields (`phrase`, `words`, `wallet_phrase`, `mnemonic`, and raw signed `psbt`) before caching.
+- Ported `tx list` to `zinc-core` `ActivityPager` (`prepare_activity_page` + `fetch`), `wait tx-confirmed` to direct Esplora queries, and removed outer retry wrapping around `wallet.broadcast()` so `zinc-core` handles single-broadcast reconciliation cleanly.
+- Migrated PSBT policy derivation to typed `AnalysisResult` inspection (`derive_psbt_policy`), covering inscriptions, rare sats, Rune burns/cenotaphs, and unverified indexer state.
 
 ## [0.3.0] - 2026-03-27
 

@@ -4,110 +4,106 @@
 
 # zinc-cli
 
-`zinc-cli` is an agent-first Bitcoin + Ordinals wallet CLI.
+`zinc-cli` is an agent-first Bitcoin, Ordinals, and Runes CLI wallet built on `zinc-core`.
 
-It uses an account-based model where each account has:
-- a taproot address for ordinals
-- a native segwit address for BTC payments
+It uses an account-based model where each account defaults to a **dual** address scheme:
+- a **Taproot** address for Ordinals and Runes
+- a **Native SegWit** address for BTC payments (also configurable to `nested` or `legacy`, or a `unified` single-Taproot scheme)
 
-Default behavior is optimized for automation (`--agent` JSON envelopes).
-Optional interactive dashboard mode is available via `--features ui`.
+Default behavior is built for reliable automation (`--agent` JSON envelopes, runtime `schema` introspection, strict Ordinal/Rune Shield defaults, and declarative spending guardrails), with clean human-readable output when `--agent` is omitted.
 
 ## Install
 
-Cargo (available now):
+Default headless CLI (from crates.io):
 
 ```bash
 cargo install zinc-wallet-cli
 ```
 
-Cargo with human dashboard/TUI:
+With the opt-in Model Context Protocol (MCP) stdio server:
 
 ```bash
-cargo install zinc-wallet-cli --features ui
+cargo install zinc-wallet-cli --features mcp
 ```
 
-Homebrew (after tap is published):
+With opt-in linked-agent sign-intent commands:
 
 ```bash
-brew tap bitcoiner-dev/zinc-cli
-brew install zinc-cli
+cargo install zinc-wallet-cli --features linked-agents
 ```
+
+Minimum Supported Rust Version (MSRV): **1.88**.
 
 ## Agent Quick Start (60 seconds)
 
 ```bash
 export ZINC_WALLET_PASSWORD='your-wallet-password'
-zinc-cli wallet init --overwrite
+zinc-cli --agent wallet init --network signet --overwrite
 zinc-cli --agent wallet info
 zinc-cli --agent sync chain
 zinc-cli --agent sync ordinals
 zinc-cli --agent balance
+zinc-cli --agent utxo list --spendable-only
 ```
 
-Expected agent envelope:
+For fast headless agent loops without Argon2 KDF latency on every invocation, use a 32-byte hex v3 vault key (`ZINC_WALLET_KEY` or `--vault-key-file` with `0600` permissions):
+
+```bash
+zinc-cli --agent --vault-key-file /path/to/vault.key wallet init --network signet --overwrite
+```
+
+Expected `--agent` success envelope:
 
 ```json
 {
   "ok": true,
   "schema_version": "1.0",
-  "command": "wallet info"
+  "correlation_id": "zinc-...",
+  "command": "wallet info",
+  "meta": {
+    "started_at_unix_ms": 1710000000000,
+    "duration_ms": 12
+  },
+  "profile": "default",
+  "version": 3,
+  "network": "signet",
+  "scheme": "dual",
+  "vault_mode": "password_kek",
+  "has_passphrase": false
 }
 ```
 
-## Human Mode
-
-The `ui` feature enables a basic terminal dashboard for humans that shows:
-- account balance
-- inscriptions
-- ordinals/payment addresses per account
-
-Even without `ui`, human command output can be tuned with:
-- `--thumb` to force thumbnail rendering on
-- `--no-thumb` to disable thumbnail rendering
-
-Run dashboard:
-
-```bash
-zinc-cli dashboard
-```
-
-## First 5 Minutes Demo
-
-```bash
-./demo/scripts/run_demo.sh
-./demo/scripts/benchmark.sh --runs 5
-```
-
-Reports are written to `demo/artifacts/`.
-
 ## What You Can Do
 
-- wallet lifecycle: `wallet init|import|info|reveal-mnemonic` (supports Seed, Watch, and WatchAddress modes)
-- sync: `sync chain|ordinals`
-- addresses and balance: `address taproot|payment`, `balance`
-- transfers: `psbt create|analyze|sign|broadcast`
-- advanced marketplace flows (hidden from top-level help): buyer offers via `offer create|publish|discover|accept|submit-ord|list-ord`; seller fixed-price listings via compact `listing sell|purchase` or primitive `listing create|activate|publish|discover|buy|coordinator-sign|finalize`
-- accounts: `account list|use`
-- waits and tx: `wait tx-confirmed|balance`, `tx list`
-- operations: `snapshot save|restore|list`, `lock info|clear`, `doctor`
-- oracle & market: `insight appraise|search`, hidden hosted-market `insight market ...`, `pulse login`, `pulse ordnet bind`
+- **Wallet lifecycle (Vault v3):** `wallet init|import|info|reveal-mnemonic|migrate` (Seed, Watch xpub, and WatchAddress modes; optional BIP-39 passphrase via `--passphrase-env`/`--passphrase-stdin`; `password_kek`, `key_env`, and `key_file` unlock modes)
+- **Sync & sealed Ord cache:** `sync chain`, `sync ordinals` (live Esplora + Ord reconciliation with authenticated sealed Ord cache)
+- **Addresses, balances, UTXOs & assets:** `address taproot|payment`, `balance`, `utxo list`, `inscription list`, `rune list`, `tx list`
+- **Audited transfers & Shield:** `psbt create|analyze|sign|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
+- **BIP-322 simple message proofs:** `message sign` (Seed profile) and offline `message verify` (no wallet profile required)
+- **Guardrails & introspection:** `policy show`, `schema [command]` (dynamic CLI + JSON Schema introspection)
+- **Accounts, waits & operations:** `account list|use`, `wait tx-confirmed|balance`, `snapshot save|restore|list`, `lock info|clear`, `scenario mine|fund|reset`, `config show|set|unset`, `setup`, `doctor`, `version`
+- **Opt-in integrations:** `mcp serve` (`--features mcp`) and hidden `pair` / `intent` linked-agent workflows (`--features linked-agents`)
+
+## Spending Guardrails & Security Model
+
+`zinc-cli` supports declarative spending guardrails (`max_sats_per_tx`, `max_fee_sats`, `max_fee_rate_sat_vb`, `allow_broadcast`, `allow_protected_assets`, `allowed_networks`, `allowed_recipients`) inspected via `zinc-cli policy show` and unconditionally enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send` (never bypassed by `--policy-mode warn`):
+
+- **User policy (`<data_dir>/policy.json`):** Protects against accidental LLM mistakes, prompt injection slips, and buggy automation. Because it is user-writable, treat it as a guardrail rather than a hard security boundary against an adversarial process running as the same OS user.
+- **System policy (`/etc/zinc-cli/policy.json` on Unix):** Loaded automatically when root-owned (`uid 0`) and not group/world-writable, and merged with the user policy by taking the strictest constraint on every field. Use a root-owned system policy—or run `zinc-cli mcp serve` under a separate OS user with isolated vault credentials—when an untrusted agent requires an enforceable boundary.
+- **Watch-only first:** Use watch-only xpub or address profiles whenever signing is not required, and fund only a dedicated low-balance hot wallet for autonomous signing.
+- **Secret handling:** Prefer `ZINC_WALLET_PASSWORD`, `--password-stdin`, `ZINC_WALLET_KEY`, or a `0600` `--vault-key-file`. In `--agent` mode, mnemonic output is redacted unless `--reveal` is passed. See [SECURITY.md](./SECURITY.md).
+- **Shield scope:** Ordinal and Rune Shield checks transactions against synced wallet and indexer state to help prevent unintended asset burns, but cannot guarantee universal protection or complete transaction understanding if upstream indexer data is stale or misconfigured.
 
 ## Docs
 
+- Agent Skill: [SKILL.md](./SKILL.md)
 - Usage guide: [USAGE.md](./USAGE.md)
-- Agent workflows: [AGENT_PLAYBOOKS.md](./AGENT_PLAYBOOKS.md)
+- Agent playbooks: [AGENT_PLAYBOOKS.md](./AGENT_PLAYBOOKS.md)
 - Command contract: [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md)
 - JSON schemas: [SCHEMAS.md](./SCHEMAS.md)
-- Demo kit: [demo/README.md](./demo/README.md)
+- Changelog: [CHANGELOG.md](./CHANGELOG.md)
+- Security policy: [SECURITY.md](./SECURITY.md)
 - Reference clients: [examples/agent_client.py](./examples/agent_client.py), [examples/agent_client.ts](./examples/agent_client.ts)
-
-## Security Notes
-
-- Prefer `ZINC_WALLET_PASSWORD` (default password env) or `--password-stdin`.
-- Use `--password-env` only when you need a non-default env var name.
-- In `--agent` mode, mnemonic output is redacted unless `--reveal` is set.
-- See [SECURITY.md](./SECURITY.md).
 
 ## License
 

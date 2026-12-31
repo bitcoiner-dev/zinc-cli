@@ -1,182 +1,143 @@
 # zinc-cli JSON Schemas (v1.0)
 
-All commands support `--agent` and emit exactly one JSON object to `stdout`.
+In `--agent` mode, every CLI command emits exactly one JSON object to `stdout` (except opt-in `mcp serve`, which speaks newline-delimited JSON-RPC 2.0 over stdio).
 
-For full contract details (typing, compatibility, and command policy), see `COMMAND_CONTRACT_V1.md`.
-For task-oriented command examples (human + agent), see `USAGE.md`.
+For machine-generated JSON Schemas directly from the installed binary, run:
 
-## Envelope
+```bash
+zinc-cli --agent schema
+zinc-cli --agent schema "psbt create"
+```
 
-Success:
+For full contract semantics, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md). For task examples, see [USAGE.md](./USAGE.md).
+
+## Envelopes
+
+### Success Envelope
 
 ```json
 {
   "ok": true,
   "schema_version": "1.0",
+  "correlation_id": "zinc-...",
   "command": "wallet info",
+  "meta": {
+    "started_at_unix_ms": 1710000000000,
+    "duration_ms": 14
+  },
   "...": "command-specific fields"
 }
 ```
 
-Error:
+When `--idempotency-key` is passed on a mutating command, success envelopes also include:
+
+```json
+"idempotency": {
+  "key": "send-0001",
+  "replayed": false,
+  "recorded_at_unix_ms": 1710000000014
+}
+```
+
+### Error Envelope
 
 ```json
 {
   "ok": false,
   "schema_version": "1.0",
-  "command": "wallet info",
+  "correlation_id": "zinc-...",
+  "command": "psbt sign",
+  "meta": {
+    "started_at_unix_ms": 1710000000000,
+    "duration_ms": 18
+  },
   "error": {
-    "type": "invalid|config|auth|network|insufficient_funds|policy|not_found|internal",
-    "message": "human-readable",
-    "exit_code": 1
+    "exit_code": 14,
+    "type": "invalid|config|auth|network|insufficient_funds|policy|not_found|capability|internal",
+    "code": "policy_blocked",
+    "retryable": false,
+    "retry_after_secs": 10,
+    "hint": "Inspect the transaction with 'zinc-cli psbt analyze' before retrying...",
+    "message": "Policy error: ..."
   }
 }
 ```
 
-## Core Commands
+`retry_after_secs` and `hint` are optional and omitted when `null`.
 
+## Wallet & Config Commands
+
+- `setup`:
+  - `config_saved` (`bool`), `wizard_used` (`bool`), `profile` (`string?`), `data_dir` (`string`), `password_env` (`string`), `defaults` (`{ network, scheme, esplora_url, ord_url }`), `wallet` (`object`)
+- `config show`:
+  - persisted global config JSON object (`profile`, `data_dir`, `password_env`, `network`, `scheme`, `payment_address_type`, `esplora_url`, `ord_url`, `ascii`)
+- `config set`: `key`, `value`, `saved`
+- `config unset`: `key`, `was_set`, `saved`
 - `wallet init`:
-  - `profile`, `network`, `scheme`, `payment_address_type`, `account_index`, `phrase`
-  - `phrase` is hidden unless `--reveal` is set
-  - `words` appears only when `--reveal` is set
+  - `profile`, `version` (`3`), `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `vault_mode?` (`"password_kek" | "key_env" | "key_file"`), `has_passphrase` (`bool`), `phrase`, `words?`
+  - `phrase` is redacted and `words` is omitted in `--agent` mode unless `--reveal` is set
 - `wallet import`:
-  - `profile`, `network`, `scheme`, `payment_address_type`, `account_index`, `mode`, `imported`
-  - `phrase` appears only when `--reveal` is set
+  - `profile`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `vault_mode?`, `has_passphrase` (`bool`), `imported` (`bool`), `phrase?` (`--reveal` only)
 - `wallet info`:
-  - `profile`, `version`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `has_persistence`, `has_inscriptions`, `updated_at_unix`
-- `sync chain`:
-  - `events` (array of sync event strings)
-- `sync ordinals`:
-  - `inscriptions` (count)
-- `balance`:
-  - `total`, `spendable` (both with `immature`, `trusted_pending`, `untrusted_pending`, `confirmed`), `inscribed_sats`
-- `tx list`:
-  - `transactions` (array of tx objects from `zinc-core`)
+  - `profile`, `version`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `vault_mode?`, `has_passphrase` (`bool`), `has_persistence` (`bool`), `has_inscriptions` (`bool`), `has_sealed_ord_cache` (`bool`), `updated_at_unix` (`u64`)
+- `wallet reveal-mnemonic`:
+  - `phrase` (`string`), `words` (`usize`)
+- `wallet migrate`:
+  - `profile`, `migrated` (`bool`), `already_v3` (`bool`), `previous_version` (`u32`), `version` (`u32`), `vault_mode` (`string`)
 
-## PSBT Commands
+## Sync, Balances, UTXOs, Inscriptions, Runes & Transactions
+
+- `sync chain`:
+  - `events` (`string[]`)
+- `sync ordinals`:
+  - `inscriptions` (`usize`), `ord_indexed_height` (`u32`), `sealed_cache_hit` (`bool`)
+- `address taproot` / `address payment`:
+  - `type` (`"taproot" | "payment"`), `address` (`string`)
+- `balance`:
+  - `total`, `spendable` (each `{ immature, trusted_pending, untrusted_pending, confirmed }`), `inscribed_sats` (`u64`)
+- `utxo list`:
+  - `utxos` (`UtxoItem[]` with `txid`, `vout`, `value_sats`, `address`, `keychain`, `wallet_role`, `confirmed`, `confirmations`, `is_inscribed`, `has_inscription`, `has_rare_sats`, `rare_sat_count`, `highest_rarity`, `rare_sats`, `inscription_ids`, `inscription_offsets`, `cardinal_salvageable_sats`, `runes`), `cached` (`bool`), `synced` (`bool`)
+- `inscription list`:
+  - `inscriptions` (`Inscription[]` from `zinc-core`, sorted newest-first)
+- `rune list`:
+  - `runes` (`RuneBalanceDisplay[]` from `zinc-core`), `cached` (`bool`), `synced` (`bool`)
+- `tx list`:
+  - `transactions` (`TxItem[]` from `zinc-core`)
+
+## PSBT & Rune Transfer Commands
 
 - `psbt create`:
-  - `psbt` (base64)
+  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`)
 - `psbt analyze`:
-  - `analysis` (object from Ordinal Shield analyzer)
+  - `analysis` (`AnalysisResult` from Ordinal/Rune Shield), `safe_to_send` (`bool`), `inscription_risk` (`"none" | "low" | "medium" | "high" | "unknown"`), `policy_reasons` (`string[]`), `policy` (`{ safe_to_send, inscription_risk, reasons }`)
 - `psbt sign`:
-  - `psbt` (base64 signed PSBT)
+  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
 - `psbt broadcast`:
-  - `txid`
+  - `txid` (`string`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
+- `rune send`:
+  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`), `rune_id` (`string`), `amount` (`string`, raw `u128` base units), `fee_sats` (`u64`), `vsize` (`u64`), `postage_sats` (`u64`), `intent` (`RuneTransferIntent`)
 
-Input modes for `analyze|sign|broadcast`:
-
+Input modes for `psbt analyze|sign|broadcast` (exactly one required):
 - `--psbt <base64>`
 - `--psbt-file <path>`
-- `--psbt-stdin` (reads raw base64 PSBT from stdin)
+- `--psbt-stdin` (cannot be combined with `--password-stdin`)
 
-Exactly one PSBT input mode is required.
+## Message Signing (BIP-322 Simple)
 
-Optional output files:
+- `message sign`:
+  - `address` (`string`), `message` (`string`), `signature` (`string`), `scheme` (`"bip322-simple" | "bip322-p2sh-p2wpkh"`), `format` (`"bare-base64" | "prefixed"`), `network` (`string`)
+- `message verify`:
+  - `valid` (`bool`), `address` (`string`), `scheme` (`string`), `format` (`string`), `network` (`string`), `reason?` (`string`, present when `valid == false`)
 
-- `psbt create --out-file <path>`
-- `psbt sign --out-file <path>`
+## Policy & Introspection
 
-## Offer Commands
+- `policy show`:
+  - `effective`: `SpendingPolicy` (`max_sats_per_tx?`, `max_fee_sats?`, `max_fee_rate_sat_vb?`, `allow_broadcast?`, `allow_protected_assets?`, `allowed_networks?`, `allowed_recipients?`)
+  - `sources`: array of `{ source: "user" | "system", path: string, loaded: bool, policy?: SpendingPolicy }`
+- `schema [command...]`:
+  - `schema_version` (`"1.0"`), `cli_version` (`string`), `filter` (`string | null`), `global_flags` (`SchemaArgInfo[]`), `commands` (`SchemaCommandInfo[]`), `error_codes` (`ErrorCodeInfo[]`), `schemas` (JSON Schema map for `SuccessEnvelope`, `ErrorEnvelope`, `ErrorResponseEnvelope`, `PsbtPolicy`, `SpendingPolicy`, `LoadedSpendingPolicy`, `BtcBalance`)
 
-- `offer create`:
-  - `inscription`
-  - `ask_sats`
-  - `fee_rate_sat_vb`
-  - `seller_address`
-  - `seller_outpoint`
-  - `seller_pubkey_hex`
-  - `expires_at_unix`
-  - `thumbnail_lines` (optional)
-  - `hide_inscription_ids`
-  - `raw_response` (canonical full response payload)
-- `offer publish`:
-  - `event_id`
-  - `accepted_relays` (count)
-  - `total_relays` (count)
-  - `publish_results` (per-relay acceptance/message rows)
-  - `raw_response`
-- `offer discover`:
-  - `event_count`
-  - `offer_count`
-  - `offers`
-  - `thumbnail_lines` (optional)
-  - `hide_inscription_ids`
-  - `raw_response`
-- `offer submit-ord`:
-  - `ord_url`
-  - `submitted` (bool)
-  - `raw_response`
-- `offer list-ord`:
-  - `ord_url`
-  - `count`
-  - `offers`
-  - `raw_response`
-- `offer accept`:
-  - `inscription`
-  - `ask_sats`
-  - `txid`
-  - `dry_run` (bool)
-  - `inscription_risk`
-  - `thumbnail_lines` (optional)
-  - `hide_inscription_ids`
-  - `raw_response`
-
-Input modes and rules:
-
-- For `offer publish`, exactly one of:
-  - `--offer-json <json>`
-  - `--offer-file <path>`
-  - `--offer-stdin` (reads offer JSON from stdin)
-- For `offer accept`, exactly one of:
-  - `--offer-json <json>`
-  - `--offer-file <path>`
-  - `--offer-stdin` (reads offer JSON from stdin)
-- For `offer submit-ord`, exactly one of:
-  - `--psbt <base64>`
-  - `--psbt-file <path>`
-  - `--psbt-stdin` (reads base64 PSBT from stdin)
-- `offer create` requires ord indexer metadata (`--ord-url`) for the target inscription.
-- `offer create` accepts optional `--seller-payout-address` to override payout destination output.
-- `offer create` accepts optional `--publisher-pubkey-hex` to override the embedded envelope publisher key.
-- `offer publish` and `offer discover` require at least one `--relay`.
-
-## Listing Commands
-
-Fixed-price listings are seller-initiated sale PSBT envelopes. They are distinct from buyer-initiated `offer` envelopes.
-
-- `listing create`: `inscription`, `ask_sats`, `fee_rate_sat_vb`, `seller_outpoint`, `passthrough_outpoint`, `seller_pubkey_hex`, `coordinator_pubkey_hex`, `expires_at_unix`, `raw_response`
-- `listing sell`: raw JSON with `action`, `inscription`, `ask_sats`, `fee_rate_sat_vb`, `seller_outpoint`, `passthrough_outpoint`, `seller_pubkey_hex`, `coordinator_pubkey_hex`, `expires_at_unix`, `listing`, `activation?`, `publish?`
-- `listing activate`: `inscription`, `txid`, `dry_run`, `inscription_risk`, `raw_response`
-- `listing publish`: `event_id`, `accepted_relays`, `total_relays`, `publish_results`, `raw_response`
-- `listing discover`: `event_count`, `listing_count`, `listings`, `raw_response`
-- `listing buy`: `inscription`, `ask_sats`, `fee_sats`, `buyer_input_count`, `raw_response`
-- `listing coordinator-sign`: `inscription`, `ask_sats`, `raw_response`
-- `listing finalize`: `inscription`, `ask_sats`, `txid`, `broadcast`, `raw_response`
-- `listing purchase`: raw JSON with `action`, `inscription`, `ask_sats`, `fee_sats`, `seller_input_index`, `buyer_input_count`, `buyer_receive_output_index`, `psbt`, `listing`, `coordinator?`, `finalized?`
-
-Input modes and rules:
-
-- For listing source commands, exactly one of `--listing-json`, `--listing-file`, `--listing-stdin` is required.
-- `--password-stdin` cannot be combined with `--listing-stdin`.
-- `listing publish` and `listing discover` require at least one `--relay`.
-- `listing sell` is the high-level seller wrapper; `--relay` requires `--secret-key-hex`, and `--dry-run` requires `--activate`.
-- `listing purchase` is the high-level buyer wrapper; it accepts either a listing source or relay discovery, and relay discovery requires `--expect-inscription`.
-- `listing create` requires ord indexer metadata and the inscription must already be in the wallet.
-- `listing activate` is the explicit TX1 signing/broadcast step; `--dry-run` signs locally without broadcast.
-
-## Account/Wait/Snapshot
-
-## Hosted Market
-
-Hidden `insight market` commands return raw JSON from the Pulse ord.net gateway. The gateway owns upstream ord.net session storage; the CLI only uses normal Pulse auth.
-
-- `pulse ordnet bind`: `bound`, `provider`, `ordinals_address`, `payment_address`, `requires_confirmed_payment_balance_btc`, `raw_response`
-- `insight market listings|sales|collection-inscriptions|offers|my-offers`: raw upstream JSON
-- `insight market buy-preflight`: raw upstream preflight JSON; CLI includes active payment public key and expectation metadata
-- JSON-body market commands require exactly one of `--json`, `--file`, `--stdin`
-- Submit-phase market commands require explicit expectation flags, validate those expectations against the preflight JSON, add signed PSBT fields, and return raw upstream submit JSON
-- If Pulse is configured with a non-ord.net trading provider such as Satflow, hosted market commands fail with a `capability` error because Satflow is metadata/statistics only.
+## Account, Wait, Snapshot, Lock, Scenario & Doctor
 
 - `account list`: `accounts`
 - `account use`: `previous_account_index`, `account_index`, `taproot_address`, `payment_address?`
@@ -187,20 +148,15 @@ Hidden `insight market` commands return raw JSON from the Pulse ord.net gateway.
 - `snapshot list`: `snapshots`
 - `lock info`: `profile`, `lock_path`, `locked`, `owner_pid`, `created_at_unix`, `age_secs`
 - `lock clear`: `profile`, `lock_path`, `cleared`
-
-## Scenario (Regtest)
-
 - `scenario mine`: `blocks`, `address`, `raw_output`
 - `scenario fund`: `address`, `amount_btc`, `txid`, `mine_blocks`, `mine_address`, `generated_blocks`
-- `scenario reset`: `removed` (paths)
+- `scenario reset`: `removed` (`string[]`)
+- `doctor`: `healthy`, `esplora_url`, `esplora_reachable`, `ord_url`, `ord_reachable`, `ord_indexing_height`, `ord_error`
 
-## Doctor
+## Opt-In Features
 
-- `doctor`:
-  - `healthy`
-  - `esplora_url`
-  - `esplora_reachable`
-  - `ord_url`
-  - `ord_reachable`
-  - `ord_indexing_height`
-  - `ord_error`
+- **`--features mcp` (`mcp serve`):**
+  - Newline-delimited JSON-RPC 2.0 over stdio (`protocolVersion: "2024-11-05"` or `"2025-03-26"`).
+  - `tools/call` returns `{ content: [{ type: "text", text }], structuredContent, isError: bool }`, where `structuredContent` is the command payload on success or the `ErrorEnvelope` on error.
+- **`--features linked-agents` (`pair` / `intent`):**
+  - `pair start|finish|list|show|pause|resume|revoke` and `intent send|wait-receipt|fixture-generate|fixture-verify` emit structured JSON envelopes when compiled with `--features linked-agents`.

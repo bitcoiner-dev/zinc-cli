@@ -3,52 +3,136 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate-local:
-    if: ${{ github.event_name == 'pull_request' || !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        command:
-          - cargo test --tests
-          - cargo check --no-default-features
-          - cargo check --features ui
-          - cargo package --no-verify
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Checkout zinc-core sibling (path dependency)
-        run: |
-          git clone --depth 1 https://github.com/bitcoiner-dev/zinc-core.git "$GITHUB_WORKSPACE/../zinc-core-public"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run ${{ matrix.command }}
-        run: ${{ matrix.command }}
-
-  validate-release-deps:
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+  quality:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
-      - name: Validate exact zinc-core release pin
-        run: |
-          if ! grep -Eq '^[[:space:]]*zinc-core[[:space:]]*=[[:space:]]*\{[^}]*version[[:space:]]*=[[:space:]]*"=[0-9]+\.[0-9]+\.[0-9]+"[^}]*\}' Cargo.toml; then
-            echo "Expected an exact zinc-core version pin in Cargo.toml (e.g. version = \"=0.1.2\")."
-            echo "Current zinc-core dependency line:"
-            grep -n '^[[:space:]]*zinc-core[[:space:]]*=' Cargo.toml || true
-            exit 1
-          fi
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: quality
 
-      - name: Verify package against released zinc-core dependency
-        run: cargo package
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Clippy (linked-agents feature)
+        run: cargo clippy --locked --features linked-agents --all-targets -- -D warnings
+
+      - name: Run Clippy (mcp feature)
+        run: cargo clippy --locked --features mcp --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+
+      - name: Run tests (default features)
+        run: cargo test --locked
+
+      - name: Run tests (linked-agents feature)
+        run: cargo test --locked --features linked-agents
+
+      - name: Run tests (mcp feature)
+        run: cargo test --locked --features mcp
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.88
+
+      - name: Check minimum supported Rust version (1.88)
+        run: cargo check --locked --all-targets
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check
+
+      - name: Audit Cargo.lock advisories
+        run: cargo audit --deny warnings
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: package
+
+      - name: Verify crate packaging
+        run: cargo package --locked

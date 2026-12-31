@@ -1,0 +1,28 @@
+# Advisories accepted for `cargo audit --deny warnings`.
+# Each entry must explain why it does not affect zinc-cli builds.
+# Re-check each entry when dependencies change, and remove it once fixed or dropped.
+[advisories]
+ignore = [
+    # async-std and pin-utils are dev-dependencies only (via httpmock 0.7.0);
+    # neither is compiled into the shipped zinc-cli binary.
+    "RUSTSEC-2025-0052",
+    "RUSTSEC-2026-0441",
+    # chrono is marked unmaintained with no known vulnerability. Used for local
+    # timestamp formatting and locked transitively via serde_with/ordinals.
+    "RUSTSEC-2026-0543",
+    # heapless 0.8 unsoundness. Only opt-in `--features linked-agents` builds
+    # compile faster-hex (through zinc-core/sign-intent -> nostr); default and
+    # `--features mcp` builds never compile it. faster-hex 0.10 declares
+    # heapless only for builds without `alloc`, so heapless is unused when
+    # `nostr` enables `alloc`. nostr 0.45 requires faster-hex 0.10, and every
+    # fixed faster-hex release requires Rust 1.95 (above the 1.88 MSRV).
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]

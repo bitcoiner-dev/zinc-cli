@@ -1,50 +1,50 @@
 # zinc-cli Command Contract v1
 
-Status: Implemented (`schema_version = "1.0"`) as of 2026-02-26
+Status: Implemented (`schema_version = "1.0"`, CLI v0.5.0)
 Scope: Native CLI command contract for both human users and AI agents.
 
-This document defines the active `v1` command contract. It is additive with current CLI JSON outputs so existing integrations can migrate safely.
+This document defines the active `v1` command contract. For runtime machine-generated schemas from the compiled binary, run `zinc-cli --agent schema` (or `zinc-cli --agent schema "<command>"`).
 
 ## 1) Design Goals
 
-1. One wallet engine and one command model for both humans and agents.
-2. Stable machine-readable responses in `--agent` mode.
-3. Strict, typed error taxonomy for automation reliability.
-4. Backward-compatible rollout from current `SCHEMAS.md` behavior.
+1. One wallet engine (`zinc-core`) and one command model for both humans and agents.
+2. Stable machine-readable JSON envelopes in `--agent` mode.
+3. Semantic process exit codes and typed, retry-aware error envelopes.
+4. Safe-by-default agent operation (`--policy-mode strict`, fail-closed Ord verification, and unbypassable `SpendingPolicy` guardrails).
 
 ## 2) Execution Profiles
 
-1. Human profile
-- Default output mode (`ZINC_CLI_OUTPUT=human`).
-- Output is a curated, styled, user-friendly presentation.
+1. **Human profile**
+   - Default output mode (`ZINC_CLI_OUTPUT=human`).
+   - Styled terminal output (`--ascii` disables Unicode formatting).
+   - `--policy-mode` defaults to `warn`.
+2. **Agent profile**
+   - Enabled via `--agent` or `ZINC_CLI_OUTPUT=agent`.
+   - Emits exactly one JSON object on `stdout` per invocation (except `mcp serve`, which owns `stdout` exclusively for newline-delimited JSON-RPC 2.0 frames).
+   - Forces ASCII mode and defaults `--policy-mode` to `strict`.
+   - Non-JSON diagnostics are emitted only to `stderr`.
 
-2. Agent profile
-- CLI called with `--agent` or `ZINC_CLI_OUTPUT=agent`.
-- Exactly one JSON object on `stdout` per invocation.
-- Non-JSON noise must not be printed to `stdout`.
+## 3) Global Flags & Configuration Precedence
 
-## 3) Global Flags (Supported)
+Supported global flags (accepted before or after subcommands):
 
-`--agent`, `--yes`, `--password-env`, `--password-stdin`, `--reveal`, `--data-dir`, `--profile`, `--network`, `--scheme`, `--payment-address-type`, `--esplora-url`, `--ord-url`, `--pulse-url`, `--pulse-api-token`, `--ascii`, `--no-images`, `--thumb`, `--no-thumb`, `--correlation-id`, `--log-json`, `--idempotency-key`, `--network-timeout-secs`, `--network-retries`, `--policy-mode`
+`--agent`, `--yes`, `--password-env`, `--password-stdin`, `--vault-key-env`, `--vault-key-file`, `--reveal`, `--data-dir`, `--profile`, `--network`, `--scheme`, `--payment-address-type`, `--esplora-url`, `--ord-url`, `--ascii`, `--correlation-id`, `--log-json`, `--idempotency-key`, `--network-timeout-secs`, `--network-retries`, `--policy-mode`
 
-Global flags are supported both before and after command tokens.
+Strict precedence order:
 
-Password defaults:
-- If `--password-env` is omitted, the CLI reads password from `ZINC_WALLET_PASSWORD`.
+`explicit CLI flag > ZINC_CLI_* env var > existing profile > global config (~/.zinc-cli/config.json) > built-in default`
 
-Reliability defaults:
-- `--network-timeout-secs` defaults to `30`.
-- `--network-retries` defaults to `0`.
-- `--policy-mode` defaults to `warn`.
-
-Human-output defaults:
-- Thumbnails are enabled by default in human mode.
-- `--no-thumb` or `--no-images` disables thumbnails.
-- In `--agent` mode thumbnails are disabled by default unless `--thumb` is set.
+Key defaults and validation rules:
+- **Profile name:** default `default`; validated against `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` everywhere (profile paths, snapshots, idempotency cache, `config set profile`, `setup`).
+- **Network:** default `bitcoin`; passing a `--network` that conflicts with an existing profile fails with `error.code = "profile_network_mismatch"` (exit code `10`).
+- **Endpoints:** `--esplora-url` and `--ord-url` are persisted on `wallet init`/`import` and act as transient runtime overrides on existing profiles (never mutating the persisted profile).
+- **Vault unlock:** `password_kek` uses `ZINC_WALLET_PASSWORD` (or `--password-env`/`--password-stdin`); external DEK uses `--vault-key-file` (`0600` enforced) or `--vault-key-env` (default `ZINC_WALLET_KEY` when no password source is supplied).
+- **Reliability:** `--network-timeout-secs` defaults to `30` (must be `> 0`); `--network-retries` defaults to `0` (not applied around `psbt broadcast`, which uses `zinc-core` single-broadcast reconciliation).
+- **Policy mode:** `--policy-mode` defaults to `strict` when `--agent` is set, and `warn` otherwise.
 
 ## 4) JSON Envelope
 
-## Success
+### Success
 
 ```json
 {
@@ -60,50 +60,59 @@ Human-output defaults:
 }
 ```
 
-## Error
+### Error
 
 ```json
 {
   "ok": false,
   "schema_version": "1.0",
   "correlation_id": "zinc-...",
-  "command": "wallet info",
+  "command": "psbt sign",
   "meta": {
     "started_at_unix_ms": 1710000000000,
     "duration_ms": 42
   },
   "error": {
-    "type": "invalid|config|auth|network|insufficient_funds|policy|not_found|internal",
-    "message": "human-readable",
-    "exit_code": 1
+    "exit_code": 14,
+    "type": "policy",
+    "code": "spending_policy_blocked",
+    "retryable": false,
+    "retry_after_secs": 10,
+    "hint": "Review active spending guardrails with 'zinc-cli policy show'. Spending policy limits cannot be bypassed with '--policy-mode warn'.",
+    "message": "Policy error: spending policy blocked: ..."
   }
 }
 ```
 
-Notes:
-1. `schema_version` and `command` are target-required for v1 implementation.
-2. `correlation_id` is stable for one invocation and should be used by agents for tracing.
+Envelope notes:
+1. `retry_after_secs` and `hint` are omitted when `None`.
+2. In `--agent` mode, `--help` and `--version` return `ok: true`, `error: null`, `help_text`, `command_list`, `global_flags`, and exit with code `0`.
 3. Clients must ignore unknown fields for forward compatibility.
 
-Idempotency for mutating commands:
-1. When `--idempotency-key <key>` is provided on a mutating command, successful results are cached.
-2. Repeating the same mutating command payload with the same key replays the cached success result.
-3. Reusing the same key for a different mutating payload returns `error.type=invalid`.
-4. Mutating success payloads include additive field:
-`idempotency: { key: string, replayed: bool, recorded_at_unix_ms: u128 }`
+### Idempotency for Mutating Commands
+
+1. Passing `--idempotency-key <key>` on a mutating command caches successful results keyed by a SHA-256 request fingerprint.
+2. Repeating the exact same mutating command and key replays the cached success result with `idempotency: { key, replayed: true, recorded_at_unix_ms }`.
+3. Reusing the same key with a different payload returns `error.type = "invalid"` (exit code `2`).
+4. Sensitive fields (`phrase`, `words`, `wallet_phrase`, `mnemonic`, and raw signed `psbt`) are redacted before persistence.
 
 ## 5) Exit Codes and Error Taxonomy
 
-| error.type | exit_code | Meaning |
-|---|---:|---|
-| `invalid` | 2 | invalid command, flags, or values |
-| `config` | 10 | local profile/config/storage issue |
-| `auth` | 11 | password/decryption/auth issue |
-| `network` | 12 | remote API/network/connectivity issue |
-| `insufficient_funds` | 13 | balance insufficient for requested spend/fees |
-| `policy` | 14 | ordinals/policy/security guard blocked operation |
-| `not_found` | 15 | requested profile/resource/tx not found |
-| `internal` | 1 | unexpected internal error |
+The process exit code always matches `error.exit_code` (in both `--agent` JSON and human modes).
+
+| `error.type` | `exit_code` | `error.code` values | Retryable | Meaning |
+|---|---:|---|---|---|
+| `invalid` | `2` | `invalid_input`, `<dep>_protocol_rejected`, `<dep>_conflict` | `false` | Invalid CLI args, address, PSBT, payload, or upstream protocol rejection/conflict |
+| `config` | `10` | `config_error`, `io_error`, `vault_migration_required`, `profile_locked`, `profile_network_mismatch`, `<dep>_wrong_network` | `false` (`true` for `profile_locked`) | Local profile/config/IO issue, legacy vault needing migration, active lock, or network mismatch |
+| `auth` | `11` | `auth_failed` | `false` | Missing or incorrect wallet password, passphrase, or vault DEK |
+| `network` | `12` | `network_error`, `network_timeout`, `<dep>_<category_or_upstream>` (e.g. `ord_index_lag`, `ord_rate_limited`, `esplora_timeout`) | `true` (broadcast: only `rate_limited`/`offline`/`unavailable`) | Remote Esplora/Ord/Electrum transport or backend failure |
+| `insufficient_funds` | `13` | `insufficient_funds` | `false` | Confirmed spendable BTC or Rune balance insufficient |
+| `policy` | `14` | `policy_blocked`, `spending_policy_blocked` | `false` | Blocked by Ordinal/Rune Shield strict mode or `SpendingPolicy` guardrails |
+| `not_found` | `15` | `not_found` | `false` | Requested profile, snapshot, Rune, owned address, or command schema not found |
+| `capability` | `16` | `capability_missing` | `false` | Command requires a `Seed` profile; active profile is `Watch`-only |
+| `internal` | `1` | `internal_error` | `false` | Unexpected internal error |
+
+`<dep>` is one of `esplora`, `electrum`, or `ord` (mapped from `zinc-core`'s `BackendFailureV1`).
 
 ## 6) Shared Type Definitions
 
@@ -112,577 +121,109 @@ Idempotency for mutating commands:
 | `Network` | `bitcoin \| signet \| testnet \| regtest` |
 | `Scheme` | `unified \| dual` |
 | `PaymentAddressType` | `native \| nested \| legacy` |
-| `SatsBreakdown` | `{ immature: u64, trusted_pending: u64, untrusted_pending: u64, confirmed: u64 }` |
-| `BalanceResponse` | `{ total: SatsBreakdown, spendable: SatsBreakdown, inscribed_sats: u64 }` |
-| `TxItem` | `{ txid: string, amount_sats: i64, fee_sats: u64, confirmation_time: u64 \| null, tx_type: "send" \| "receive", inscriptions: InscriptionDetails[], parent_txids: string[], index: usize }` |
-| `InscriptionDetails` | `{ id: string, number: i64, content_type: string \| null }` |
-| `Account` | `{ index: u32, label: string, taprootAddress: string, taprootPublicKey: string, paymentAddress: string \| null, paymentPublicKey: string \| null }` |
-| `ProfileMode` | `"seed" \| "watch" \| "watch_address"` |
-| `CollectionResult` | `{ stats: { slug: string, floor_sats: u64, ... }, metadata: { name: string, description: string, image_url: string, ... } }` |
-
-`u64` and `i64` are JSON numbers in v1.
-
-## 7) Command Contracts
-
-All commands below describe `--agent` response payloads.
-
-## 7.1 wallet init
-
-Command:
-`wallet init [--words 12|24] [--network ...] [--scheme ...] [--payment-address-type native|nested|legacy] [--esplora-url <url>] [--ord-url <url>] [--overwrite]`
-
-Success fields:
-`profile`, `version`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `phrase`
-
-Notes:
-1. `phrase` is redacted by default and only shows the real mnemonic when `--reveal` is set.
-2. `words` is emitted only when `--reveal` is set.
-
-## 7.2 wallet import
-
-Command:
-`wallet import [--mnemonic <phrase>] [--taproot-xpub <xpub>] [--payment-xpub <xpub>] [--address <addr>] [--network ...] [--scheme ...] [--payment-address-type native|nested|legacy] [--esplora-url <url>] [--ord-url <url>] [--overwrite]`
-
-Success fields:
-`profile`, `network`, `scheme`, `payment_address_type`, `account_index`, `mode`, `imported`
-
-Optional fields:
-`phrase` (only when `--reveal` is set)
-
-## 7.3 wallet info
-
-Command:
-`wallet info`
-
-Success fields:
-`profile`, `version`, `network`, `scheme`, `mode`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `account_gap_limit`, `address_scan_depth`, `has_persistence`, `has_inscriptions`, `updated_at_unix`
-
-## 7.4 sync chain
-
-Command:
-`sync chain`
-
-Success fields:
-`events` as `string[]`
-
-## 7.5 sync ordinals
-
-Command:
-`sync ordinals`
-
-Success fields:
-`inscriptions` as `u64` count
-
-## 7.6 address taproot
-
-Command:
-`address taproot [--index N] [--new]`
-
-Success fields:
-`type`, `address`
-
-Where `type = "taproot"`.
-
-## 7.7 address payment
-
-Command:
-`address payment [--index N] [--new]`
-
-Success fields:
-`type`, `address`
-
-Where `type = "payment"`.
-
-## 7.8 balance
-
-Command:
-`balance`
-
-Success fields:
-`total`, `spendable`, `inscribed_sats`
-
-## 7.9 tx list
-
-Command:
-`tx list [--limit N]`
-
-Success fields:
-`transactions` as `TxItem[]`
-
-## 7.10 psbt create
-
-Command:
-`psbt create --to <addr> --amount-sats <n> --fee-rate <n> [--out-file <path>]`
-
-Success fields:
-`psbt`
-
-## 7.11 psbt analyze
-
-Command:
-`psbt analyze [--psbt <base64> | --psbt-file <path> | --psbt-stdin]`
-
-Success fields:
-`analysis`
-
-Expected analysis object:
-`warning_level`, `inscriptions_burned`, `inscription_destinations`, `fee_sats`, `warnings`, `inputs`, `outputs`
-
-Additive policy fields:
-`safe_to_send`, `inscription_risk`, `policy_reasons`, `policy`
-
-`policy` shape:
-`{ safe_to_send: bool, inscription_risk: "none" | "low" | "medium" | "high" | "unknown", reasons: string[] }`
-
-## 7.12 psbt sign
-
-Command:
-`psbt sign [--psbt <base64> | --psbt-file <path> | --psbt-stdin] [--sign-inputs 0,1] [--sighash N] [--finalize] [--out-file <path>]`
-
-Success fields:
-`psbt`
-
-Additive policy fields:
-`safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
-
-## 7.13 psbt broadcast
-
-Command:
-`psbt broadcast [--psbt <base64> | --psbt-file <path> | --psbt-stdin]`
-
-Success fields:
-`txid`
-
-Additive policy fields:
-`safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
-
-## 7.14 account list
-
-Command:
-`account list [--count N]`
-
-Success fields:
-`accounts` as `Account[]`
-
-## 7.15 account use
-
-Command:
-`account use --index N`
-
-Success fields:
-`previous_account_index`, `account_index`, `taproot_address`, `payment_address`
-
-## 7.16 wait tx-confirmed
-
-Command:
-`wait tx-confirmed --txid <id> [--timeout-secs N] [--poll-secs N]`
-
-Success fields:
-`txid`, `confirmation_time`
-
-Additive fields:
-`confirmed`, `waited_secs`
-
-## 7.17 wait balance
-
-Command:
-`wait balance --confirmed-at-least <n> [--timeout-secs N] [--poll-secs N]`
-
-Success fields:
-`confirmed`
-
-Additive fields:
-`confirmed_balance`, `target`, `waited_secs`
-
-## 7.18 snapshot save
-
-Command:
-`snapshot save --name <name> [--overwrite]`
-
-Success fields:
-`snapshot`
-
-## 7.19 snapshot restore
-
-Command:
-`snapshot restore --name <name>`
-
-Success fields:
-`restored`
-
-## 7.20 snapshot list
-
-Command:
-`snapshot list`
-
-Success fields:
-`snapshots` as `string[]`
-
-## 7.21 lock info
-
-Command:
-`lock info`
-
-Success fields:
-`profile`, `lock_path`, `locked`, `owner_pid`, `created_at_unix`, `age_secs`
-
-## 7.22 lock clear
-
-Command:
-`lock clear`
-
-Success fields:
-`profile`, `lock_path`, `cleared`
-
-## 7.23 scenario mine
-
-Command:
-`scenario mine [--blocks N] [--address <addr>]`
-
-Success fields:
-`blocks`, `address`, `raw_output`
-
-## 7.24 scenario fund
-
-Command:
-`scenario fund [--amount-btc <decimal>] [--address <addr>] [--mine-blocks N]`
-
-Success fields:
-`address`, `amount_btc`, `txid`, `mine_blocks`, `mine_address`, `generated_blocks`
-
-## 7.25 scenario reset
-
-Command:
-`scenario reset [--remove-profile] [--remove-snapshots]`
-
-Success fields:
-`removed`
-
-## 7.26 doctor
-
-Command:
-`doctor`
-
-Success fields:
-`healthy`, `esplora_url`, `esplora_reachable`, `ord_url`, `ord_reachable`, `ord_indexing_height`, `ord_error`
-
-## 7.27 offer create
-
-Command:
-`offer create --inscription <id> --amount <u64> --fee-rate <u64> [--expires-in-secs <u64>] [--created-at-unix <unix>] [--nonce <u64>] [--seller-payout-address <addr>] [--publisher-pubkey-hex <xonly-hex>] [--submit-ord] [--offer-out-file <path>] [--psbt-out-file <path>]`
-
-Notes:
-- `--amount` has alias `--ask-sats`.
-- `--ord-url` must be configured or provided as a global override.
-- `--seller-payout-address` overrides payout destination output while preserving seller input metadata from ord inscription output.
-
-Success fields:
-`inscription`, `ask_sats`, `fee_rate_sat_vb`, `seller_address`, `seller_outpoint`, `seller_pubkey_hex`, `expires_at_unix`, `thumbnail_lines?`, `hide_inscription_ids`, `raw_response`
-
-## 7.28 offer publish
-
-Command:
-`offer publish [--offer-json <json> | --offer-file <path> | --offer-stdin] --secret-key-hex <hex> --relay <url>... [--created-at-unix <unix>] [--timeout-ms N]`
-
-Success fields:
-`event_id`, `accepted_relays`, `total_relays`, `publish_results`, `raw_response`
-
-## 7.29 offer discover
-
-Command:
-`offer discover --relay <url>... [--limit N] [--timeout-ms N]`
-
-Success fields:
-`event_count`, `offer_count`, `offers`, `thumbnail_lines?`, `hide_inscription_ids`, `raw_response`
-
-## 7.30 offer submit-ord
-
-Command:
-`offer submit-ord [--psbt <base64> | --psbt-file <path> | --psbt-stdin]`
-
-Success fields:
-`ord_url`, `submitted`, `raw_response`
-
-## 7.31 offer list-ord
-
-Command:
-`offer list-ord`
-
-Success fields:
-`ord_url`, `count`, `offers`, `raw_response`
-
-## 7.32 offer accept
-
-Command:
-`offer accept [--offer-json <json> | --offer-file <path> | --offer-stdin] [--expect-inscription <id>] [--expect-ask-sats <u64>] [--dry-run]`
-
-Success fields:
-`inscription`, `ask_sats`, `txid`, `dry_run`, `inscription_risk`, `thumbnail_lines?`, `hide_inscription_ids`, `raw_response`
-
-## 7.32.0 listing sell
-
-Command:
-`listing sell --inscription <id> --amount <u64> --fee-rate <u64> --coordinator-pubkey-hex <xonly-hex> [--expires-in-secs <u64>] [--created-at-unix <unix>] [--nonce <u64>] [--seller-payout-address <addr>] [--recovery-address <addr>] [--activate] [--dry-run] [--relay <url>... --secret-key-hex <hex>] [--listing-out-file <path>] [--tx1-out-file <path>] [--sale-psbt-out-file <path>] [--recovery-psbt-out-file <path>] [--signed-tx1-out-file <path>] [--timeout-ms N]`
-
-Success fields:
-raw JSON with `action`, `inscription`, `ask_sats`, `fee_rate_sat_vb`, `seller_outpoint`, `passthrough_outpoint`, `seller_pubkey_hex`, `coordinator_pubkey_hex`, `expires_at_unix`, `listing`, `ord_url`, `activation?`, `publish?`
-
-Notes:
-1. Agent convenience wrapper for seller flow.
-2. Builds the same listing envelope and PSBTs as `listing create`.
-3. When `--activate` is set, signs TX1; `--dry-run` avoids broadcast.
-4. When `--relay` is supplied, `--secret-key-hex` is required and the listing is published after creation/activation.
-
-## 7.32.1 listing create
-
-Command:
-`listing create --inscription <id> --amount <u64> --fee-rate <u64> --coordinator-pubkey-hex <xonly-hex> [--expires-in-secs <u64>] [--created-at-unix <unix>] [--nonce <u64>] [--seller-payout-address <addr>] [--recovery-address <addr>] [--listing-out-file <path>] [--tx1-out-file <path>] [--sale-psbt-out-file <path>] [--recovery-psbt-out-file <path>]`
-
-Success fields:
-`inscription`, `ask_sats`, `fee_rate_sat_vb`, `seller_outpoint`, `passthrough_outpoint`, `seller_pubkey_hex`, `coordinator_pubkey_hex`, `expires_at_unix`, `raw_response`
-
-Notes:
-1. Seller-initiated fixed-price listing flow; distinct from buyer-initiated `offer`.
-2. Requires the inscription to already be in the wallet.
-3. Builds TX1, sale, and recovery PSBTs; the sale PSBT is seller-signed with `SIGHASH_SINGLE|ANYONECANPAY`.
-
-## 7.32.2 listing activate
-
-Command:
-`listing activate [--listing-json <json> | --listing-file <path> | --listing-stdin] [--dry-run] [--signed-tx1-out-file <path>]`
-
-Success fields:
-`inscription`, `txid`, `dry_run`, `inscription_risk`, `raw_response`
-
-## 7.32.3 listing publish
-
-Command:
-`listing publish [--listing-json <json> | --listing-file <path> | --listing-stdin] --secret-key-hex <hex> --relay <url>... [--created-at-unix <unix>] [--timeout-ms N]`
-
-Success fields:
-`event_id`, `accepted_relays`, `total_relays`, `publish_results`, `raw_response`
-
-## 7.32.4 listing discover
-
-Command:
-`listing discover --relay <url>... [--limit N] [--timeout-ms N]`
-
-Success fields:
-`event_count`, `listing_count`, `listings`, `raw_response`
-
-## 7.32.5 listing buy
-
-Command:
-`listing buy [--listing-json <json> | --listing-file <path> | --listing-stdin] [--expect-inscription <id>] [--expect-ask-sats <u64>] [--listing-out-file <path>] [--psbt-out-file <path>]`
-
-Success fields:
-`inscription`, `ask_sats`, `fee_sats`, `buyer_input_count`, `raw_response`
-
-## 7.32.6 listing coordinator-sign
-
-Command:
-`listing coordinator-sign [--listing-json <json> | --listing-file <path> | --listing-stdin] --secret-key-hex <hex> [--created-at-unix <unix>] [--listing-out-file <path>] [--psbt-out-file <path>]`
-
-Success fields:
-`inscription`, `ask_sats`, `raw_response`
-
-## 7.32.7 listing finalize
-
-Command:
-`listing finalize [--listing-json <json> | --listing-file <path> | --listing-stdin] [--broadcast] [--finalized-psbt-out-file <path>] [--tx-hex-out-file <path>]`
-
-Success fields:
-`inscription`, `ask_sats`, `txid`, `broadcast`, `raw_response`
-
-## 7.32.8 listing purchase
-
-Command:
-`listing purchase ([--listing-json <json> | --listing-file <path> | --listing-stdin] | --relay <url>...) [--expect-inscription <id>] [--expect-ask-sats <u64>] [--limit N] [--timeout-ms N] [--coordinator-secret-key-hex <hex>] [--finalize] [--broadcast] [--listing-out-file <path>] [--psbt-out-file <path>] [--finalized-psbt-out-file <path>] [--tx-hex-out-file <path>]`
-
-Success fields:
-raw JSON with `action`, `inscription`, `ask_sats`, `fee_sats`, `seller_input_index`, `buyer_input_count`, `buyer_receive_output_index`, `psbt`, `listing`, `coordinator?`, `finalized?`
-
-Notes:
-1. Agent convenience wrapper for buyer flow.
-2. Accepts either a listing source or relay discovery, not both.
-3. `--expect-inscription` is required when purchasing from relay discovery.
-4. `--finalize` requires `--coordinator-secret-key-hex`; `--broadcast` requires `--finalize`.
-
-## 7.33 pulse login
-
-Command:
-`pulse login [--token <token>] [--global] [--no-open]`
-
-Success fields:
-`message`
-
-Notes:
-1. Defaults to OAuth2 Device Authorization flow (URL + code).
-2. Auto-opens browser unless `--no-open` is specified.
-3. Use `--token <token>` for manual/CI login (legacy behavior).
-4. Supports `--global` to persist session in global config; otherwise per-profile.
-
-## 7.33.1 pulse ordnet bind
-
-Command:
-`pulse ordnet bind`
-
-Success fields:
-`bound`, `provider`, `ordinals_address`, `payment_address`, `requires_confirmed_payment_balance_btc`, `raw_response`
-
-Notes:
-1. Requires an authenticated Pulse session.
-2. Requests ord.net challenges through Pulse, signs each challenge with the active wallet using BIP-322 simple hex signatures, and asks Pulse to verify/store the upstream ord.net session.
-3. The CLI stores no ord.net API key or ord.net bearer token.
-4. ord.net authenticated trading requires the bound payment address to satisfy the 0.01 BTC confirmed balance requirement.
-
-## 7.33.2 pulse whoami
-
-Command:
-`pulse whoami [--global]`
-
-Success fields:
-`logged_in`, `sub`, `client_id`, `expires_at`, `scopes`, `scope`
-
-Notes:
-1. Displays current authentication status for Pulse services.
-
-## 7.33.3 pulse logout
-
-Command:
-`pulse logout [--global]`
-
-Success fields:
-`message`
-
-Notes:
-1. Revokes the active session and clears local credentials.
-
-## 7.33.4 insight market
-
-Commands:
-`insight market listings [--collection-slug <slug>] [--inscription-id <id>] [--seller-address <addr>] [--sort <recent|price>] [--limit N] [--cursor <cursor>]`
-`insight market sales [--collection-slug <slug>] [--limit N] [--cursor <cursor>]`
-`insight market collection-inscriptions --slug <slug> [--sort <oldest|newest>] [--limit N] [--cursor <cursor>]`
-`insight market buy-preflight --collection-slug <slug> --listing-id <id> --inscription-id <id> [--expect-price-sats <sats>] [--raw-out-file <path>]`
-`insight market buy-submit --collection-slug <slug> --expect-inscription <id> --expect-listing-id <id> --expect-price-sats <sats> [--expect-seller-address <addr>] [--expect-buyer-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market list-preflight --collection-slug <slug> [--json <json> | --file <path> | --stdin]`
-`insight market list-submit --collection-slug <slug> --expect-inscription <id> --expect-price-sats <sats> [--expect-seller-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market delist --collection-slug <slug> --expect-inscription <id> --expect-listing-id <id> [--expect-seller-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market offers --inscription-id <id> [--history] [--page N]`
-`insight market offer-create --collection-slug <slug> [--submit] [--expect-inscription <id>] [--expect-price-sats <sats>] [--expect-buyer-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market offer-cancel --inscription-id <id> --offer-id <id>`
-`insight market offer-reject --inscription-id <id> --offer-id <id>`
-`insight market offer-accept --inscription-id <id> --offer-id <id> [--submit] [--expect-price-sats <sats>] [--expect-seller-address <addr>] [--expect-buyer-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market offer-counter --inscription-id <id> --offer-id <id> [--submit] [--reject] [--accept] [--expect-price-sats <sats>] [--expect-seller-address <addr>] [--expect-buyer-address <addr>] [--json <json> | --file <path> | --stdin]`
-`insight market my-offers [--view <owned|sent|history>] [--limit N] [--cursor <cursor>]`
-
-Success fields:
-raw JSON returned by the Pulse ord.net gateway.
-
-Notes:
-1. These commands are hidden, agent-facing hosted-market commands.
-2. They require Pulse authentication and an ord.net wallet binding for upstream authenticated access.
-3. JSON-body commands require exactly one of `--json`, `--file`, or `--stdin`.
-4. `buy-preflight` injects the active wallet payment public key and sends expectations for agent auditability.
-5. Submit-phase commands validate supplied `--expect-*` values against the preflight JSON before signing.
-6. Submit-phase commands analyze each unsigned PSBT step, enforce `--policy-mode strict`, sign only upstream-declared input indices when present, and submit the signed payload through Pulse.
-7. Hosted trading requires Pulse to be configured with the `ordnet` trading provider. Satflow-backed Pulse data is metadata/statistics only and returns `capability`/`trading_provider_unsupported` for hosted trading routes.
-
-## 7.34 insight appraise
-
-Command:
-`insight appraise [--known-only]`
-
-Success fields:
-Array of `{ inscription_id: string, number: i64, collection: string | null, floor_sats: u64 | null }`
-
-Notes:
-1. Returns appraisal and collection data for all inscriptions in the current account.
-2. Uses the configured Pulse Oracle.
-
-## 7.35 insight search
-
-Command:
-`insight search <query>`
-
-Success fields:
-Array of `CollectionResult`
-
-Notes:
-1. Searches for collection metadata and floor prices matching the query string.
-
-## 8) Input Source Rules...
-
-For `psbt analyze`, `psbt sign`, `psbt broadcast`, and `offer submit-ord` exactly one PSBT input source must be present:
-
-1. `--psbt <base64>`
-2. `--psbt-file <path>`
-3. `--psbt-stdin`
-
-If zero or multiple are provided, return `invalid`.
-
-`--password-stdin` must not be combined with `--psbt-stdin` in the same invocation.
-
-For `offer publish` and `offer accept`, exactly one offer source must be present:
-
-1. `--offer-json <json>`
-2. `--offer-file <path>`
-3. `--offer-stdin`
-
-If zero or multiple are provided, return `invalid`.
-
-For `offer publish` and `offer discover`, at least one `--relay <url>` is required.
-
-`offer create` requires `--ord-url` and a resolvable inscription on that ord indexer.
-
-For `listing activate`, `listing publish`, `listing buy`, `listing coordinator-sign`, and `listing finalize`, exactly one listing source must be present:
-
-1. `--listing-json <json>`
-2. `--listing-file <path>`
-3. `--listing-stdin`
-
-If zero or multiple are provided, return `invalid`.
-
-For `listing publish` and `listing discover`, at least one `--relay <url>` is required.
-
-For `listing purchase`, provide either exactly one listing source or at least one `--relay <url>`, not both. Relay discovery requires `--expect-inscription`.
-
-`listing create` and `listing sell` require `--ord-url` and a resolvable wallet-owned inscription on that ord indexer.
-
-When `--policy-mode strict` is set, `psbt sign`, `psbt broadcast`, `offer accept`, and `listing activate` fail closed with `error.type="policy"` for unsafe, medium/high, or unknown inscription-risk outcomes.
-
-## 9) Compatibility and Versioning Policy
-
-1. v1 changes must be additive by default.
-2. Existing field names must not be renamed in v1.
-3. Any planned removal requires:
-- deprecation notice in docs
-- one minor cycle with compatibility output
-- explicit migration note
-
-## 10) Security Contract for Agent Usage
-
-1. Agents should always use `--agent`.
-2. Agents must use password env variables or stdin; the insecure plaintext --password flag has been removed.
-3. Policy/ordinals failures must be surfaced as `error.type = "policy"` with actionable messages.
-4. Commands that mutate wallet state should remain explicit and single-purpose.
-5. Agents should set `--idempotency-key` on mutating commands and tune `--network-timeout-secs`/`--network-retries` for reliability.
-
-## 11) Structured Stderr Logs (Optional)
-
-When `--log-json` is provided, the CLI emits JSON lines to `stderr` with:
-- `event`: `command_start` \| `command_finish` \| `command_error`
-- `correlation_id`
-- `command`
-- `ts_unix_ms`
-
-These logs are additive and do not affect `stdout` contract shape.
-
-## 12) Conformance Checklist
-
-1. Every JSON response includes `ok`.
-2. Every error response includes `error.type`, `error.message`, `error.exit_code`.
-3. Each command returns only documented required fields plus optional additive fields.
-4. Unknown command/flag/value paths map to `invalid` with exit code `2`.
-5. Machine contract tests enforce envelope and representative command/error shape invariants.
+| `ProfileMode` | `seed \| watch \| watch_address` |
+| `VaultMode` | `password_kek \| key_env \| key_file` |
+| `BtcBalance` | `{ immature: u64, trusted_pending: u64, untrusted_pending: u64, confirmed: u64 }` |
+| `PsbtPolicy` | `{ safe_to_send: bool, inscription_risk: "none" \| "low" \| "medium" \| "high" \| "unknown", reasons: string[] }` |
+| `SpendingPolicy` | `{ max_sats_per_tx?: u64, max_fee_sats?: u64, max_fee_rate_sat_vb?: f64, allow_broadcast?: bool, allow_protected_assets?: bool, allowed_networks?: Network[], allowed_recipients?: string[] }` |
+
+## 7) Command Contracts (Default Build)
+
+### 7.1 `setup` & `config`
+- `setup [--profile <name>] [--data-dir <path>] [--password-env <var>] [--default-network <net>] [--default-scheme <scheme>] [--default-payment-address-type <type>] [--default-esplora-url <url>] [--default-ord-url <url>] [--restore-mnemonic <phrase>] [--words <12|24>]`
+  - Success: `config_saved`, `wizard_used`, `profile`, `data_dir`, `password_env`, `defaults`, `wallet`
+- `config show`: returns persisted global config JSON object
+- `config set <key> <value>`: returns `key`, `value`, `saved`
+- `config unset <key>`: returns `key`, `was_set`, `saved`
+
+### 7.2 `wallet`
+- `wallet init [--words 12|24] [--network <net>] [--scheme <scheme>] [--payment-address-type <type>] [--passphrase-env <var> | --passphrase-stdin] [--overwrite]`
+  - Success: `profile`, `version`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `vault_mode?`, `has_passphrase`, `phrase`, `words?` (`phrase` redacted and `words` omitted in `--agent` mode unless `--reveal` is set)
+- `wallet import (--mnemonic <phrase> [--passphrase-env <var> | --passphrase-stdin] | --taproot-xpub <xpub> [--payment-xpub <xpub>] | --address <addr>) [--network <net>] [--scheme <scheme>] [--payment-address-type <type>] [--overwrite]`
+  - Alias: `--xpub` for `--taproot-xpub`. `--address` requires `unified` scheme.
+  - Success: `profile`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `vault_mode?`, `has_passphrase`, `imported`, `phrase?`
+- `wallet info`
+  - Success: `profile`, `version`, `network`, `scheme`, `payment_address_type`, `account_index`, `esplora_url`, `ord_url`, `bitcoin_cli`, `bitcoin_cli_args`, `vault_mode?`, `has_passphrase`, `has_persistence`, `has_inscriptions`, `has_sealed_ord_cache`, `updated_at_unix`
+- `wallet reveal-mnemonic`
+  - Success: `phrase`, `words` (Seed profile required)
+- `wallet migrate`
+  - Upgrades legacy v1/v2 password vault profile to Vault v3 (`PROFILE_VERSION = 3`).
+  - Success: `profile`, `migrated`, `already_v3`, `previous_version`, `version`, `vault_mode`
+
+### 7.3 `sync`, `address`, `balance`, `utxo`, `inscription`, `tx`
+- `sync chain`: `events` (`string[]`)
+- `sync ordinals`: `inscriptions` (`usize`), `ord_indexed_height` (`u32`), `sealed_cache_hit` (`bool`)
+- `address taproot [--index N] [--new]`: `type` (`"taproot"`), `address`
+- `address payment [--index N] [--new]`: `type` (`"payment"`), `address`
+- `balance`: `total`, `spendable`, `inscribed_sats`
+- `utxo list [--limit N] [--spendable-only] [--sync]`: `utxos` (`UtxoItem[]`), `cached` (`bool`), `synced` (`bool`)
+- `inscription list [--limit N]`: `inscriptions` (`Inscription[]`, newest-first)
+- `tx list [--limit N]`: `transactions` (`TxItem[]`, fetched via `ActivityPager`)
+
+### 7.4 `psbt`
+- `psbt create --to <addr> --amount-sats <u64> --fee-rate <f64> [--out-file <path>] [--dry-run]`
+  - Runs pre-flight `SpendingPolicy`, live Esplora + Ord reconciliation, post-build `SpendingPolicy` against exact fee/outputs.
+  - Success: `psbt`, `psbt_sha256`, `dry_run`
+- `psbt analyze (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--offline]`
+  - Live Esplora + Ord reconciliation by default; `--offline` skips network sync.
+  - Success: `analysis`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `policy`
+- `psbt sign (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--sign-inputs 0,1] [--sighash N] [--finalize] [--out-file <path>] [--dry-run]`
+  - Seed profile required; runs live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield policy check before signing.
+  - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
+- `psbt broadcast (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--dry-run]`
+  - Seed profile required; runs live reconciliation, `SpendingPolicy` (`is_broadcast = true`), and Ordinal/Rune Shield check before broadcast. `--dry-run` returns deterministic extracted `txid` without broadcasting.
+  - Success: `txid`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
+
+### 7.5 `rune`
+- `rune list [--limit N] [--sync]`
+  - Success: `runes` (`RuneBalanceDisplay[]`), `cached` (`bool`), `synced` (`bool`)
+- `rune send --rune <rune_id_or_name> --to <addr> --amount <decimal_or_raw_u128> --fee-rate <f64> [--out-file <path>] [--dry-run]`
+  - Seed profile required; enforces `SpendingPolicy` (`touches_protected_assets = true`), fail-closed live reconciliation, and Ordinal/Rune Shield check.
+  - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`, `rune_id`, `amount`, `fee_sats`, `vsize`, `postage_sats`, `intent`
+
+### 7.6 `message`
+- `message sign --address <addr> --message <msg> [--format bare-base64|prefixed]`
+  - Seed profile required; preserves exact UTF-8 `--message` bytes (never trimmed). Auto-selects `bip322-simple` (P2WPKH/P2TR) or `bip322-p2sh-p2wpkh` (P2SH; `bare-base64` only).
+  - Success: `address`, `message`, `signature`, `scheme`, `format`, `network`
+- `message verify --address <addr> --message <msg> --signature <sig> [--format bare-base64|prefixed]`
+  - Offline; requires no wallet profile. Infers network from `--network` -> matching profile -> address prefix, and auto-detects `smp` prefixed proofs.
+  - Success: `valid`, `address`, `scheme`, `format`, `network`, `reason?`
+
+### 7.7 `policy` & `schema`
+- `policy show` (read-only, no wallet/lock): returns `effective` (`SpendingPolicy`) and `sources` (`[{ source, path, loaded, policy? }]`)
+- `schema [command...]` (read-only, no wallet/lock): returns `schema_version`, `cli_version`, `filter`, `global_flags`, `commands`, `error_codes`, `schemas`
+
+### 7.8 `account`, `wait`, `snapshot`, `lock`, `scenario`, `doctor`, `version`
+- `account list [--count N]`: `accounts`
+- `account use --index N`: `previous_account_index`, `account_index`, `taproot_address`, `payment_address?`
+- `wait tx-confirmed --txid <id> [--timeout-secs 300] [--poll-secs 5]`: `txid`, `confirmation_time`, `confirmed`, `waited_secs`
+- `wait balance --confirmed-at-least <u64> [--timeout-secs 300] [--poll-secs 5]`: `confirmed`, `confirmed_balance`, `target`, `waited_secs`
+- `snapshot save --name <name> [--overwrite]`: `snapshot`
+- `snapshot restore --name <name>`: `restored`
+- `snapshot list`: `snapshots`
+- `lock info`: `profile`, `lock_path`, `locked`, `owner_pid`, `created_at_unix`, `age_secs`
+- `lock clear`: `profile`, `lock_path`, `cleared`
+- `scenario mine [--blocks 1] [--address <addr>]`: `blocks`, `address`, `raw_output`
+- `scenario fund [--amount-btc 1.0] [--address <addr>] [--mine-blocks 1]`: `address`, `amount_btc`, `txid`, `mine_blocks`, `mine_address`, `generated_blocks`
+- `scenario reset [--remove-profile] [--remove-snapshots]`: `removed`
+- `doctor`: `healthy`, `esplora_url`, `esplora_reachable`, `ord_url`, `ord_reachable`, `ord_indexing_height`, `ord_error`
+- `version`: version string / metadata
+
+### 7.9 Opt-In Features (Disabled in Default Builds)
+- **`--features mcp`:** `mcp serve` — newline-delimited stdio JSON-RPC 2.0 server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 19 wallet tools with `agent = true`, `PolicyMode::Strict`, `SpendingPolicy`, and `ProfileLock` enforced.
+- **`--features linked-agents`:** hidden `pair` (`start|finish|list|show|pause|resume|revoke`) and `intent` (`pair|send|wait-receipt|fixture-generate|fixture-verify`) subcommands for remote sign-intent pairing and approvals over Nostr.
+
+## 8) Input Source, Stdin & Locking Rules
+
+1. For `psbt analyze`, `psbt sign`, and `psbt broadcast`, exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin` is required.
+2. `--password-stdin` cannot be combined with `--psbt-stdin` or `--passphrase-stdin`.
+3. `--passphrase-env` cannot be combined with `--passphrase-stdin`, and neither is permitted on watch-only `wallet import`.
+4. Profile locking uses `fs2` OS advisory exclusive locks (`try_lock_exclusive`) and is acquired only on mutating commands (`wallet init|import|migrate`, `sync chain|ordinals`, `psbt create|sign|broadcast`, `rune send`, `address --new`, `account use`, `snapshot save|restore`, `scenario *`, plus brief persistence lock in `wait balance`). Read-only commands (`wallet info`, `balance`, `utxo list`, `rune list`, `inscription list`, `tx list`, `psbt analyze`, `message sign|verify`, `policy show`, `schema`, `doctor`, `wait tx-confirmed`) do not acquire an exclusive profile lock.
+
+## 9) Security & Policy Contract
+
+1. Agents should always run with `--agent` (keeping `--policy-mode strict` enabled by default).
+2. In `--policy-mode strict`, `psbt sign`, `psbt broadcast`, and `rune send` fail closed with `error.type = "policy"`, `error.code = "policy_blocked"` (exit `14`) whenever `AnalysisResult` reports `Warn`/`Danger`, burned inscriptions/rare sats, Rune burn/cenotaph, or unverified indexer state.
+3. `SpendingPolicy` (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix) is enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`, and can **never** be bypassed with `--policy-mode warn` (`error.code = "spending_policy_blocked"`, exit `14`).
+4. User-writable `<data_dir>/policy.json` is an LLM-mistake guardrail; an adversarial enforcement boundary requires a root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
+5. Structured `stderr` logs (`--log-json`) emit JSON lines with `event` (`command_start|command_finish|command_error`), `correlation_id`, `command`, `ts_unix_ms`, and outcome fields without affecting `stdout`.

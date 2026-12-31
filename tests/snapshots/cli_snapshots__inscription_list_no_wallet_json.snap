@@ -1,14 +1,15 @@
 ---
 source: tests/cli_snapshots.rs
-assertion_line: 22
 expression: json_output
 ---
 {
   "command": "inscription list",
   "correlation_id": "[REDACTED_CORRELATION_ID]",
   "error": {
+    "code": "not_found",
     "exit_code": 15,
     "message": "[REDACTED_ERROR_MESSAGE]",
+    "retryable": false,
     "type": "not_found"
   },
   "meta": {

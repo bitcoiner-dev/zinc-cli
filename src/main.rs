@@ -225,9 +225,8 @@ async fn main() {
                             &preparse_correlation_id,
                             started_at_unix_ms,
                         );
-                    } else {
-                        err.exit();
                     }
+                    err.exit();
                 }
             }
         }
@@ -240,9 +239,8 @@ async fn main() {
                     &preparse_correlation_id,
                     started_at_unix_ms,
                 );
-            } else {
-                err.exit();
             }
+            err.exit();
         }
     };
 
@@ -387,7 +385,8 @@ async fn main() {
                 println!("{}", presenter.render(&val));
             }
         }
-        Err((err, cli_final)) => {
+        Err(boxed) => {
+            let (err, cli_final) = *boxed;
             let cid = cli_final
                 .correlation_id
                 .as_deref()
@@ -1024,11 +1023,13 @@ fn attach_idempotency_metadata(
     })
 }
 
-pub(crate) async fn run(cli: Cli) -> Result<(crate::output::CommandOutput, Cli), (AppError, Cli)> {
+pub(crate) async fn run(
+    cli: Cli,
+) -> Result<(crate::output::CommandOutput, Cli), Box<(AppError, Cli)>> {
     let outcome = Box::pin(dispatch(&cli)).await;
     match outcome {
         Ok(v) => Ok((v, cli)),
-        Err(e) => Err((e, cli)),
+        Err(e) => Err(Box::new((e, cli))),
     }
 }
 

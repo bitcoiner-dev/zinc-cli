@@ -566,7 +566,7 @@ mod tests {
         let policy = derive_psbt_policy(&clean_analysis());
         assert!(policy.safe_to_send);
         assert_eq!(policy.inscription_risk, "none");
-        assert!(policy.policy_reasons.is_empty());
+        assert_eq!(policy.policy_reasons, Vec::<String>::new());
         assert!(!strict_mode_should_block(&policy));
     }
 

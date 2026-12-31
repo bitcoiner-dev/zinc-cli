@@ -2158,7 +2158,7 @@ fn message_sign_and_verify_with_message_stdin_preserves_exact_newlines() {
         assert_eq!(sign_json["address"], addr.as_str());
         assert_eq!(sign_json["message"], challenge);
         let sig = sign_json["signature"].as_str().unwrap().to_string();
-        assert!(!sig.is_empty());
+        assert_ne!(sig, "");
 
         // Offline verify via --message-stdin with exact bytes must succeed.
         let mut verify_child = clean_cmd(&home)

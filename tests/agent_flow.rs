@@ -180,8 +180,7 @@ fn tx_list_contains(tx_list_json: &Value, txid: &str) -> bool {
 
 fn live_tests_enabled() -> bool {
     std::env::var("ZINC_CLI_LIVE_TESTS")
-        .ok()
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn ensure_live_test_enabled(test_name: &str) -> bool {
@@ -333,7 +332,7 @@ fn test_agent_wallet_workflow() {
     );
     assert_ok(&create);
     let unsigned_psbt = get_str(&create, "psbt");
-    assert!(!unsigned_psbt.is_empty());
+    assert_ne!(unsigned_psbt, "");
 
     let analyze = run_zinc(
         &["psbt", "analyze", "--psbt", &unsigned_psbt],

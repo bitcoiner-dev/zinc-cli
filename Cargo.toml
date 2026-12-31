@@ -7,7 +7,6 @@ license = "MIT"
 description = "Agent-first Bitcoin + Ordinals CLI wallet with account-based taproot ordinals + native segwit payment addresses (optional human mode)"
 readme = "README.md"
 repository = "https://github.com/bitcoiner-dev/zinc-cli"
-homepage = "https://github.com/bitcoiner-dev/zinc-cli"
 documentation = "https://docs.rs/zinc-wallet-cli"
 keywords = ["bitcoin", "ordinals", "wallet", "cli", "agent"]
 categories = ["command-line-utilities", "cryptography::cryptocurrencies"]

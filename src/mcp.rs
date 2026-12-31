@@ -343,7 +343,8 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
         "message_sign" => Command::Message(MessageArgs {
             action: MessageAction::Sign {
                 address: req_str(args, "address")?,
-                message: req_str(args, "message")?,
+                message: Some(req_str(args, "message")?),
+                message_stdin: false,
                 format: opt_message_format(args, "format")?,
             },
         }),
@@ -355,7 +356,8 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
             Command::Message(MessageArgs {
                 action: MessageAction::Verify {
                     address: req_str(args, "address")?,
-                    message: req_str(args, "message")?,
+                    message: Some(req_str(args, "message")?),
+                    message_stdin: false,
                     signature: req_str(args, "signature")?,
                     format: opt_message_format(args, "format")?,
                 },

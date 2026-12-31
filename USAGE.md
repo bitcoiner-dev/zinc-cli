@@ -255,6 +255,11 @@ zinc-cli --agent message sign \
   --message "Exact UTF-8 statement" \
   --format bare-base64
 
+# Sign a multiline UTF-8 challenge verbatim from stdin (mutually exclusive with --password-stdin)
+printf 'Sign in to example.org\nNonce: 12345\n' | zinc-cli --agent message sign \
+  --address <owned_address> \
+  --message-stdin
+
 # Prefixed ('smp...') format for P2WPKH / P2TR
 zinc-cli --agent message sign \
   --address <owned_taproot_or_segwit_address> \

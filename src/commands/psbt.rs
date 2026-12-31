@@ -140,8 +140,17 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
                 .await?;
 
-            let (analysis, typed_analysis, policy) =
-                analyze_psbt_with_typed_policy(&session.wallet, &source)?;
+            let sign_input_indices = parse_indices(sign_inputs.as_deref())?;
+            let selected_scope = if sign_input_indices.is_empty() {
+                None
+            } else {
+                Some(sign_input_indices.as_slice())
+            };
+            let (analysis, typed_analysis, policy) = analyze_psbt_with_typed_policy_for_inputs(
+                &session.wallet,
+                &source,
+                selected_scope,
+            )?;
             // Enforce SpendingPolicy unconditionally BEFORE signing (never bypassed by --policy-mode warn).
             enforce_policy_for_analysis(
                 &service_config(cli),
@@ -152,7 +161,6 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 false,
             )?;
             enforce_policy_mode(cli, &policy)?;
-            let sign_input_indices = parse_indices(sign_inputs.as_deref())?;
 
             if *dry_run {
                 let psbt_sha256 = compute_psbt_sha256(&source);
@@ -291,9 +299,72 @@ pub(crate) struct PsbtPolicyDecision {
 }
 
 pub(crate) fn derive_psbt_policy(analysis: &AnalysisResult) -> PsbtPolicyDecision {
+    derive_psbt_policy_for_inputs(analysis, None)
+}
+
+fn is_permitted_foreign_partial_sighash_finding(
+    finding: &zinc_core::review_facts::ReviewFindingV1,
+    analysis: &AnalysisResult,
+    selected_inputs: Option<&[usize]>,
+) -> bool {
+    use zinc_core::review_facts::FindingCode;
+    if finding.severity != WarningLevel::Warn {
+        return false;
+    }
+    if !matches!(
+        finding.code,
+        FindingCode::AnyoneCanPay | FindingCode::SighashSingle
+    ) {
+        return false;
+    }
+    let Some(idx) = finding.input_index else {
+        return false;
+    };
+    let is_foreign = analysis.inputs.get(idx).is_some_and(|input| !input.is_mine);
+    let is_unselected = selected_inputs.is_none_or(|sel| !sel.contains(&idx));
+    is_foreign && is_unselected
+}
+
+fn is_permitted_foreign_partial_sighash_warning(
+    warning: &str,
+    analysis: &AnalysisResult,
+    selected_inputs: Option<&[usize]>,
+) -> bool {
+    let Some(rest) = warning.strip_prefix("Input #") else {
+        return false;
+    };
+    let Some((num_str, tail)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Ok(idx) = num_str.parse::<usize>() else {
+        return false;
+    };
+    let matches_sighash_warn =
+        tail.starts_with("uses ANYONECANPAY.") || tail.starts_with("uses SIGHASH_SINGLE.");
+    if !matches_sighash_warn {
+        return false;
+    }
+    let is_foreign = analysis.inputs.get(idx).is_some_and(|input| !input.is_mine);
+    let is_unselected = selected_inputs.is_none_or(|sel| !sel.contains(&idx));
+    is_foreign && is_unselected
+}
+
+pub(crate) fn derive_psbt_policy_for_inputs(
+    analysis: &AnalysisResult,
+    selected_inputs: Option<&[usize]>,
+) -> PsbtPolicyDecision {
     let mut policy_reasons = Vec::new();
     let mut has_danger = matches!(analysis.warning_level, WarningLevel::Danger);
-    let mut has_warn = matches!(analysis.warning_level, WarningLevel::Warn);
+    // Treat `WarningLevel::Warn` as non-blocking ONLY when every structured finding is a
+    // foreign, unselected `AnyoneCanPay` or `SighashSingle` sighash (matches `zinc-core`'s
+    // `review_facts` rule for marketplace buyer purchases).
+    let only_permitted_foreign_sighash_warns = !analysis.findings.is_empty()
+        && analysis.findings.iter().all(|finding| {
+            finding.severity == WarningLevel::Safe
+                || is_permitted_foreign_partial_sighash_finding(finding, analysis, selected_inputs)
+        });
+    let mut has_warn = matches!(analysis.warning_level, WarningLevel::Warn)
+        && !only_permitted_foreign_sighash_warns;
 
     if !analysis.inscriptions_burned.is_empty() {
         has_danger = true;
@@ -354,6 +425,9 @@ pub(crate) fn derive_psbt_policy(analysis: &AnalysisResult) -> PsbtPolicyDecisio
     }
 
     for finding in &analysis.findings {
+        if is_permitted_foreign_partial_sighash_finding(finding, analysis, selected_inputs) {
+            continue;
+        }
         match finding.severity {
             WarningLevel::Danger => {
                 has_danger = true;
@@ -368,9 +442,12 @@ pub(crate) fn derive_psbt_policy(analysis: &AnalysisResult) -> PsbtPolicyDecisio
     }
 
     for warning in &analysis.warnings {
-        if !warning.trim().is_empty() {
-            policy_reasons.push(warning.clone());
+        if warning.trim().is_empty()
+            || is_permitted_foreign_partial_sighash_warning(warning, analysis, selected_inputs)
+        {
+            continue;
         }
+        policy_reasons.push(warning.clone());
     }
 
     policy_reasons.sort();
@@ -404,12 +481,20 @@ pub(crate) fn analyze_psbt_with_typed_policy(
     wallet: &ZincWallet,
     source: &str,
 ) -> Result<(Value, AnalysisResult, PsbtPolicyDecision), AppError> {
+    analyze_psbt_with_typed_policy_for_inputs(wallet, source, None)
+}
+
+pub(crate) fn analyze_psbt_with_typed_policy_for_inputs(
+    wallet: &ZincWallet,
+    source: &str,
+    selected_inputs: Option<&[usize]>,
+) -> Result<(Value, AnalysisResult, PsbtPolicyDecision), AppError> {
     let analysis_json = wallet.analyze_psbt(source).map_err(map_wallet_error)?;
     let typed: AnalysisResult = serde_json::from_str(&analysis_json)
         .map_err(|e| AppError::Internal(format!("invalid Shield AnalysisResult json: {e}")))?;
     let parsed: Value = serde_json::from_str(&analysis_json)
         .map_err(|e| AppError::Internal(format!("invalid analysis json: {e}")))?;
-    let policy = derive_psbt_policy(&typed);
+    let policy = derive_psbt_policy_for_inputs(&typed, selected_inputs);
     Ok((parsed, typed, policy))
 }
 
@@ -449,7 +534,7 @@ pub(crate) fn enforce_policy_mode(cli: &Cli, policy: &PsbtPolicyDecision) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_psbt_policy, strict_mode_should_block};
+    use super::{derive_psbt_policy, derive_psbt_policy_for_inputs, strict_mode_should_block};
     use std::collections::HashMap;
     use zinc_core::ordinals::runes::{RuneActions, RuneAmount};
     use zinc_core::ordinals::shield::{AnalysisResult, RareSatInfo, WarningLevel};
@@ -573,5 +658,62 @@ mod tests {
         assert!(!policy.safe_to_send);
         assert_eq!(policy.inscription_risk, "high");
         assert!(strict_mode_should_block(&policy));
+    }
+
+    #[test]
+    fn foreign_unselected_0x83_is_permitted_while_owned_or_selected_0x83_blocks() {
+        use zinc_core::ordinals::shield::InputInfo;
+
+        let make_input = |is_mine: bool| InputInfo {
+            txid: "00".repeat(32),
+            vout: 0,
+            value: 546,
+            script_pubkey: String::new(),
+            address: None,
+            is_mine,
+            inscriptions: vec![],
+            runes: vec![],
+            rare_sats: vec![],
+            confirmation: None,
+            signature_status: None,
+        };
+
+        let mut analysis = clean_analysis();
+        analysis.warning_level = WarningLevel::Warn;
+        analysis.inputs = vec![make_input(false), make_input(true)];
+        analysis.findings = vec![
+            ReviewFindingV1 {
+                code: FindingCode::AnyoneCanPay,
+                severity: WarningLevel::Warn,
+                input_index: Some(0),
+            },
+            ReviewFindingV1 {
+                code: FindingCode::SighashSingle,
+                severity: WarningLevel::Warn,
+                input_index: Some(0),
+            },
+        ];
+        analysis.warnings = vec![
+            "Input #0 uses ANYONECANPAY. Inputs can be added.".to_string(),
+            "Input #0 uses SIGHASH_SINGLE. Check output matching.".to_string(),
+        ];
+
+        // Foreign unselected input #0 while signing owned input #1 -> safe!
+        let p_foreign_unselected = derive_psbt_policy_for_inputs(&analysis, Some(&[1]));
+        assert!(p_foreign_unselected.safe_to_send);
+        assert_eq!(p_foreign_unselected.inscription_risk, "none");
+        assert!(!strict_mode_should_block(&p_foreign_unselected));
+
+        // Selecting input #0 itself -> blocked!
+        let p_selected = derive_psbt_policy_for_inputs(&analysis, Some(&[0]));
+        assert!(!p_selected.safe_to_send);
+        assert!(strict_mode_should_block(&p_selected));
+
+        // Owned input #0 with 0x83 -> ALWAYS blocked!
+        let mut owned_analysis = analysis;
+        owned_analysis.inputs[0].is_mine = true;
+        let p_owned = derive_psbt_policy_for_inputs(&owned_analysis, Some(&[1]));
+        assert!(!p_owned.safe_to_send);
+        assert!(strict_mode_should_block(&p_owned));
     }
 }

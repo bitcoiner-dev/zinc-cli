@@ -87,6 +87,9 @@ zinc-cli --agent psbt broadcast --psbt-file /tmp/rune.signed.psbt
 # Sign (Seed profile required; exact UTF-8 message, never trimmed)
 zinc-cli --agent message sign --address <owned_address> --message "<exact text>"
 
+# Sign multiline UTF-8 message verbatim from stdin (mutually exclusive with --password-stdin)
+printf 'Sign in\nNonce: 123\n' | zinc-cli --agent message sign --address <owned_address> --message-stdin
+
 # Verify offline (no wallet profile required; auto-detects network and 'smp' prefix)
 zinc-cli --agent message verify --address <address> --message "<exact text>" --signature "<sig>"
 ```

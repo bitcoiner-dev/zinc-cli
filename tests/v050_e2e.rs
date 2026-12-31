@@ -2051,3 +2051,454 @@ fn httpmock_full_e2e_sync_sealed_cache_utxo_tx_wait_doctor_psbt_and_policy() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn message_sign_and_verify_with_message_stdin_preserves_exact_newlines() {
+    let home = unique_dir("msg-stdin-home");
+    let data_dir = unique_dir("msg-stdin-data");
+    fs::create_dir_all(&home).unwrap();
+    let dek_hex = "b2".repeat(32);
+
+    let import = clean_cmd(&home)
+        .env("ZINC_WALLET_KEY", &dek_hex)
+        .args([
+            "--agent",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--vault-key-env",
+            "ZINC_WALLET_KEY",
+            "wallet",
+            "import",
+            "--mnemonic",
+            TEST_MNEMONIC,
+            "--network",
+            "regtest",
+            "--scheme",
+            "dual",
+            "--overwrite",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(import.status.code(), Some(0));
+
+    let taproot_addr = parse_json(
+        &clean_cmd(&home)
+            .env("ZINC_WALLET_KEY", &dek_hex)
+            .args([
+                "--agent",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "address",
+                "taproot",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let payment_addr = parse_json(
+        &clean_cmd(&home)
+            .env("ZINC_WALLET_KEY", &dek_hex)
+            .args([
+                "--agent",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "address",
+                "payment",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Multiline UTF-8 login challenge with intentional trailing newline + indentation.
+    let challenge = "Sign in to example.org\nNonce: 9f8e7d6c\n  exact spaces preserved\n";
+
+    for addr in [&taproot_addr, &payment_addr] {
+        let mut child = clean_cmd(&home)
+            .env("ZINC_WALLET_KEY", &dek_hex)
+            .args([
+                "--agent",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "message",
+                "sign",
+                "--address",
+                addr,
+                "--message-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(challenge.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sign_json = parse_json(&out.stdout);
+        assert_eq!(sign_json["ok"], true);
+        assert_eq!(sign_json["command"], "message sign");
+        assert_eq!(sign_json["address"], addr.as_str());
+        assert_eq!(sign_json["message"], challenge);
+        let sig = sign_json["signature"].as_str().unwrap().to_string();
+        assert!(!sig.is_empty());
+
+        // Offline verify via --message-stdin with exact bytes must succeed.
+        let mut verify_child = clean_cmd(&home)
+            .args([
+                "--agent",
+                "--network",
+                "regtest",
+                "message",
+                "verify",
+                "--address",
+                addr,
+                "--message-stdin",
+                "--signature",
+                &sig,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        verify_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(challenge.as_bytes())
+            .unwrap();
+        let verify_out = verify_child.wait_with_output().unwrap();
+        assert_eq!(verify_out.status.code(), Some(0));
+        assert_eq!(parse_json(&verify_out.stdout)["valid"], true);
+
+        // Stripping the trailing newline MUST fail verification (proving exact bytes were signed).
+        let trimmed = challenge.trim_end_matches('\n');
+        let verify_trimmed = clean_cmd(&home)
+            .args([
+                "--agent",
+                "--network",
+                "regtest",
+                "message",
+                "verify",
+                "--address",
+                addr,
+                "--message",
+                trimmed,
+                "--signature",
+                &sig,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(verify_trimmed.status.code(), Some(0));
+        assert_eq!(parse_json(&verify_trimmed.stdout)["valid"], false);
+    }
+
+    // Reject conflicting --message + --message-stdin and --password-stdin + --message-stdin.
+    let conflict = clean_cmd(&home)
+        .env("ZINC_WALLET_KEY", &dek_hex)
+        .args([
+            "--agent",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "message",
+            "sign",
+            "--address",
+            &taproot_addr,
+            "--message",
+            "hi",
+            "--message-stdin",
+        ])
+        .output()
+        .unwrap();
+    assert_err_envelope(&conflict, 2, "invalid", "invalid_input", false);
+
+    let stdin_conflict = clean_cmd(&home)
+        .args([
+            "--agent",
+            "--password-stdin",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "message",
+            "sign",
+            "--address",
+            &taproot_addr,
+            "--message-stdin",
+        ])
+        .output()
+        .unwrap();
+    assert_err_envelope(&stdin_conflict, 2, "invalid", "invalid_input", false);
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn buyer_marketplace_purchase_psbt_with_foreign_0x83_and_runestone_signs_in_strict_mode() {
+    let home = unique_dir("buyer-0x83-home");
+    let data_dir = unique_dir("buyer-0x83-data");
+    fs::create_dir_all(&home).unwrap();
+    let dek_hex = "c3".repeat(32);
+
+    // Import buyer wallet on regtest (dual: taproot ordinals/runes + native segwit payment).
+    let import = clean_cmd(&home)
+        .env("ZINC_WALLET_KEY", &dek_hex)
+        .args([
+            "--agent",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--vault-key-env",
+            "ZINC_WALLET_KEY",
+            "wallet",
+            "import",
+            "--mnemonic",
+            TEST_MNEMONIC,
+            "--network",
+            "regtest",
+            "--scheme",
+            "dual",
+            "--overwrite",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(import.status.code(), Some(0));
+
+    let payment_addr = parse_json(
+        &clean_cmd(&home)
+            .env("ZINC_WALLET_KEY", &dek_hex)
+            .args([
+                "--agent",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "address",
+                "payment",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let taproot_addr = parse_json(
+        &clean_cmd(&home)
+            .env("ZINC_WALLET_KEY", &dek_hex)
+            .args([
+                "--agent",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "address",
+                "taproot",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let backends = FundedMockBackends::start(&payment_addr, &taproot_addr);
+
+    // Re-import pointing at our mock Esplora + Ord servers so live sync + reconciliation succeed.
+    let reimport = clean_cmd(&home)
+        .env("ZINC_WALLET_KEY", &dek_hex)
+        .args([
+            "--agent",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--vault-key-env",
+            "ZINC_WALLET_KEY",
+            "--esplora-url",
+            &backends.esplora.base_url(),
+            "--ord-url",
+            &backends.ord.base_url(),
+            "wallet",
+            "import",
+            "--mnemonic",
+            TEST_MNEMONIC,
+            "--network",
+            "regtest",
+            "--scheme",
+            "dual",
+            "--overwrite",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(reimport.status.code(), Some(0));
+
+    // Build a realistic marketplace Rune purchase PSBT:
+    // - Input 0: foreign seller Taproot input ALREADY marked PSBT_IN_SIGHASH_TYPE = 0x83
+    //            (SINGLE|ANYONECANPAY) with a 65-byte foreign tap_key_sig ending in 0x83.
+    // - Input 1: buyer's confirmed clean cardinal P2WPKH UTXO (100,000 sats, funding_tx:0).
+    // - Output 0: seller BTC payout (50,546 sats).
+    // - Output 1: valid Runestone OP_RETURN OP_13 setting pointer = 2 (buyer taproot output).
+    // - Output 2: buyer taproot receive output (546 sats).
+    // - Output 3: buyer payment change output (48,000 sats).
+    let seller_xonly =
+        bitcoin::XOnlyPublicKey::from_slice(&[0x02; 32]).expect("valid foreign xonly pubkey");
+    let seller_spk = ScriptBuf::new_p2tr_tweaked(
+        bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(seller_xonly),
+    );
+    let buyer_tap_spk = Address::from_str(&taproot_addr)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+    let buyer_pay_spk = Address::from_str(&payment_addr)
+        .unwrap()
+        .require_network(Network::Regtest)
+        .unwrap()
+        .script_pubkey();
+
+    let runestone_spk = bitcoin::blockdata::script::Builder::new()
+        .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+        .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_13)
+        .push_slice([22u8, 2u8]) // tag 22 (Pointer) -> output index 2
+        .into_script();
+
+    let seller_funding_tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([0x44; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(546),
+            script_pubkey: seller_spk.clone(),
+        }],
+    };
+    let seller_outpoint = OutPoint::new(seller_funding_tx.compute_txid(), 0);
+    let buyer_outpoint = OutPoint::new(backends.funding_tx.compute_txid(), 0);
+
+    let purchase_tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: seller_outpoint,
+                ..Default::default()
+            },
+            TxIn {
+                previous_output: buyer_outpoint,
+                ..Default::default()
+            },
+        ],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(50_546),
+                script_pubkey: seller_spk.clone(),
+            },
+            TxOut {
+                value: Amount::from_sat(0),
+                script_pubkey: runestone_spk,
+            },
+            TxOut {
+                value: Amount::from_sat(546),
+                script_pubkey: buyer_tap_spk,
+            },
+            TxOut {
+                value: Amount::from_sat(48_000),
+                script_pubkey: buyer_pay_spk,
+            },
+        ],
+    };
+
+    let mut psbt = Psbt::from_unsigned_tx(purchase_tx).unwrap();
+    // Foreign input #0: witness_utxo + non_witness_utxo (authenticated prevout for P2WPKH fee defense)
+    // + PSBT_IN_SIGHASH_TYPE = 0x83 + foreign tap_key_sig.
+    let foreign_sig = bitcoin::taproot::Signature {
+        signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&[0x55; 64]).unwrap(),
+        sighash_type: bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+    };
+    psbt.inputs[0].witness_utxo = Some(seller_funding_tx.output[0].clone());
+    psbt.inputs[0].non_witness_utxo = Some(seller_funding_tx);
+    psbt.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(0x83));
+    psbt.inputs[0].tap_key_sig = Some(foreign_sig);
+
+    // Wallet input #1: clean cardinal P2WPKH prevout (non_witness_utxo required for non-Taproot authentication)
+    psbt.inputs[1].witness_utxo = Some(backends.funding_tx.output[0].clone());
+    psbt.inputs[1].non_witness_utxo = Some(backends.funding_tx.clone());
+
+    let purchase_psbt_b64 = B64.encode(psbt.serialize());
+
+    // Sign ONLY input 1 via --psbt-stdin in default `--agent` mode (`--policy-mode strict`).
+    let mut child = clean_cmd(&home)
+        .env("ZINC_WALLET_KEY", &dek_hex)
+        .args([
+            "--agent",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "psbt",
+            "sign",
+            "--psbt-stdin",
+            "--sign-inputs",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(purchase_psbt_b64.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "buyer purchase PSBT with foreign 0x83 input #0 must succeed in strict mode; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sign_json = parse_json(&out.stdout);
+    assert_eq!(sign_json["ok"], true);
+    assert_eq!(sign_json["safe_to_send"], true);
+    assert_eq!(sign_json["inscription_risk"], "none");
+
+    // Verify signed PSBT preserves foreign input #0 (0x83 + sig) untouched and signed input #1.
+    let signed_bytes = B64
+        .decode(sign_json["psbt"].as_str().unwrap().trim())
+        .unwrap();
+    let signed_psbt = Psbt::deserialize(&signed_bytes).unwrap();
+    assert_eq!(
+        signed_psbt.inputs[0].sighash_type,
+        Some(bitcoin::psbt::PsbtSighashType::from_u32(0x83)),
+        "foreign input #0 sighash_type 0x83 must be preserved unchanged"
+    );
+    assert_eq!(
+        signed_psbt.inputs[0].tap_key_sig,
+        Some(foreign_sig),
+        "foreign input #0 tap_key_sig must be preserved unchanged"
+    );
+    assert!(
+        !signed_psbt.inputs[1].partial_sigs.is_empty(),
+        "selected buyer input #1 must be signed"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -6,19 +6,24 @@ use crate::utils::parse_network;
 use crate::{load_wallet_session, profile_path, read_profile};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::Address;
+use std::io::Read;
 use std::str::FromStr;
 use zinc_core::message_signing::{
     verify_simple, MessageEncoding, MessageSigningError, SimpleMessageRequestV1, SimpleProofFormat,
     SimpleProofScheme,
 };
 
+const MAX_MESSAGE_STDIN_BYTES: usize = 64 * 1024;
+
 pub async fn run(cli: &Cli, args: &MessageArgs) -> Result<CommandOutput, AppError> {
     match &args.action {
         MessageAction::Sign {
             address,
             message,
+            message_stdin,
             format,
         } => {
+            let message = resolve_message_input(cli, message.as_deref(), *message_stdin)?;
             let session = load_wallet_session(cli)?;
             session.require_seed_mode()?;
             let network = session.profile.network;
@@ -44,7 +49,7 @@ pub async fn run(cli: &Cli, args: &MessageArgs) -> Result<CommandOutput, AppErro
 
             Ok(CommandOutput::MessageSign {
                 address: address.clone(),
-                message: message.clone(),
+                message,
                 signature,
                 scheme: scheme_label(scheme).to_string(),
                 format: format_label(proof_format).to_string(),
@@ -54,9 +59,11 @@ pub async fn run(cli: &Cli, args: &MessageArgs) -> Result<CommandOutput, AppErro
         MessageAction::Verify {
             address,
             message,
+            message_stdin,
             signature,
             format,
         } => {
+            let message = resolve_message_input(cli, message.as_deref(), *message_stdin)?;
             let network = resolve_verify_network(cli, address)?;
             let btc_network: bitcoin::Network = network.into();
 
@@ -68,7 +75,7 @@ pub async fn run(cli: &Cli, args: &MessageArgs) -> Result<CommandOutput, AppErro
                 version: 1,
                 scheme,
                 address: address.clone(),
-                message: message.clone(),
+                message,
                 encoding: MessageEncoding::Utf8,
                 format: proof_format,
             };
@@ -92,6 +99,44 @@ pub async fn run(cli: &Cli, args: &MessageArgs) -> Result<CommandOutput, AppErro
                 }),
                 Err(err) => Err(map_message_signing_error(err)),
             }
+        }
+    }
+}
+
+fn resolve_message_input(
+    cli: &Cli,
+    message: Option<&str>,
+    message_stdin: bool,
+) -> Result<String, AppError> {
+    if message_stdin && cli.password_stdin {
+        return Err(AppError::Invalid(
+            "--password-stdin cannot be combined with --message-stdin".to_string(),
+        ));
+    }
+    match (message, message_stdin) {
+        (Some(_), true) => Err(AppError::Invalid(
+            "specify exactly one of --message or --message-stdin".to_string(),
+        )),
+        (None, false) => Err(AppError::Invalid(
+            "missing message: specify --message <text> or --message-stdin".to_string(),
+        )),
+        (Some(text), false) => Ok(text.to_string()),
+        (None, true) => {
+            let mut raw = Vec::new();
+            std::io::stdin()
+                .take((MAX_MESSAGE_STDIN_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| {
+                    AppError::Invalid(format!("failed to read message from stdin: {e}"))
+                })?;
+            if raw.len() > MAX_MESSAGE_STDIN_BYTES {
+                return Err(AppError::Invalid(format!(
+                    "message from stdin exceeds maximum size of {MAX_MESSAGE_STDIN_BYTES} bytes"
+                )));
+            }
+            String::from_utf8(raw).map_err(|e| {
+                AppError::Invalid(format!("message from stdin is not valid UTF-8: {e}"))
+            })
         }
     }
 }

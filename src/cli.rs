@@ -736,8 +736,16 @@ pub enum MessageAction {
     Sign {
         #[arg(long, help = "Owned Bitcoin address to sign with")]
         address: String,
-        #[arg(long, help = "Exact UTF-8 message string to sign (never trimmed)")]
-        message: String,
+        #[arg(
+            long,
+            help = "Exact UTF-8 message string to sign (never trimmed; mutually exclusive with --message-stdin)"
+        )]
+        message: Option<String>,
+        #[arg(
+            long,
+            help = "Read exact UTF-8 message bytes from stdin (never trimmed; mutually exclusive with --message and --password-stdin)"
+        )]
+        message_stdin: bool,
         #[arg(
             long,
             value_enum,
@@ -749,8 +757,16 @@ pub enum MessageAction {
     Verify {
         #[arg(long, help = "Bitcoin address that purportedly signed the message")]
         address: String,
-        #[arg(long, help = "Exact UTF-8 message string (never trimmed)")]
-        message: String,
+        #[arg(
+            long,
+            help = "Exact UTF-8 message string (never trimmed; mutually exclusive with --message-stdin)"
+        )]
+        message: Option<String>,
+        #[arg(
+            long,
+            help = "Read exact UTF-8 message bytes from stdin (never trimmed; mutually exclusive with --message)"
+        )]
+        message_stdin: bool,
         #[arg(long, help = "BIP-322 simple signature proof")]
         signature: String,
         #[arg(

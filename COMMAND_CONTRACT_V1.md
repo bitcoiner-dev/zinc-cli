@@ -182,10 +182,10 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
   - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`, `rune_id`, `amount`, `fee_sats`, `vsize`, `postage_sats`, `intent`
 
 ### 7.6 `message`
-- `message sign --address <addr> --message <msg> [--format bare-base64|prefixed]`
-  - Seed profile required; preserves exact UTF-8 `--message` bytes (never trimmed). Auto-selects `bip322-simple` (P2WPKH/P2TR) or `bip322-p2sh-p2wpkh` (P2SH; `bare-base64` only).
+- `message sign --address <addr> (--message <msg> | --message-stdin) [--format bare-base64|prefixed]`
+  - Seed profile required; preserves exact UTF-8 bytes (never trimmed; `--message-stdin` reads raw stdin bytes verbatim and is mutually exclusive with `--message` and `--password-stdin`). Auto-selects `bip322-simple` (P2WPKH/P2TR) or `bip322-p2sh-p2wpkh` (P2SH; `bare-base64` only).
   - Success: `address`, `message`, `signature`, `scheme`, `format`, `network`
-- `message verify --address <addr> --message <msg> --signature <sig> [--format bare-base64|prefixed]`
+- `message verify --address <addr> (--message <msg> | --message-stdin) --signature <sig> [--format bare-base64|prefixed]`
   - Offline; requires no wallet profile. Infers network from `--network` -> matching profile -> address prefix, and auto-detects `smp` prefixed proofs.
   - Success: `valid`, `address`, `scheme`, `format`, `network`, `reason?`
 

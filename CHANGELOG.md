@@ -23,7 +23,7 @@ All notable changes to this project will be documented in this file.
 - **New wallet & agent commands:**
   - `utxo list [--limit N] [--spendable-only] [--sync]` for inspecting confirmed/unconfirmed UTXOs and cardinal vs protected asset status.
   - `rune list [--limit N] [--sync]` and `rune send --rune <id_or_name> --to <addr> --amount <decimal_or_raw_u128> --fee-rate <f64> [--out-file <path>] [--dry-run]` with fail-closed live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield checks.
-  - `message sign` and offline `message verify` for BIP-322 simple message proofs (`bip322-simple` and `bip322-p2sh-p2wpkh`, `bare-base64` and `prefixed` formats).
+  - `message sign` and offline `message verify` for BIP-322 simple message proofs (`bip322-simple` and `bip322-p2sh-p2wpkh`, `bare-base64` and `prefixed` formats, `--message` or exact-byte `--message-stdin`).
   - `schema [command...]` for runtime CLI flag/command introspection, error-code tables, and `schemars` JSON Schemas.
   - `policy show` and declarative `SpendingPolicy` guardrails (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix), unconditionally enforced on `psbt create`, `psbt sign`, `psbt broadcast`, and `rune send`.
 - **Opt-in MCP stdio server (`--features mcp`):**

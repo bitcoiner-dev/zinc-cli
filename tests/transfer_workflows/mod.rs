@@ -58,10 +58,10 @@ fn btc_review_reserves_inputs_and_replay_binds_to_resolved_file_and_wallet() {
         ],
     );
     assert_eq!(conflict["code"], "input_reserved");
-    assert!(f.run(&["utxo", "list", "--spendable-only"])["utxos"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        f.run(&["utxo", "list", "--spendable-only"])["utxos"],
+        json!([])
+    );
     let approve = [
         "transfer",
         "approve",

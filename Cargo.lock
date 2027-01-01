@@ -4579,9 +4579,9 @@ dependencies = [
 
 [[package]]
 name = "zinc-core"
-version = "0.17.3"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e99ff8fd81796e3e2e0b3df0aefcfaa5b60b8bc6f8f2ec3a21dbb91b6907b9"
+checksum = "c510b397f8210231c2c81a6c18618ad568968d081c9698eadbf9901f40f1de15"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4632,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "zinc-wallet-cli"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "assert_cmd",

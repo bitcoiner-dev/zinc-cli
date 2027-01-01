@@ -36,7 +36,7 @@ Minimum Supported Rust Version (MSRV): **1.88**.
 
 ## Agent quick start
 
-Install 0.7.0 with `cargo install zinc-wallet-cli --version 0.7.0 --locked --features mcp`. Start with an operator-configured watch-only profile.
+Install 0.8.0 with `cargo install zinc-wallet-cli --version 0.8.0 --locked --features mcp`. Start with an operator-configured watch-only profile.
 
 ```bash
 zinc-cli --agent wallet info
@@ -73,7 +73,7 @@ Expected `--agent` success envelope:
 - **Sync & sealed Ord cache:** `sync chain`, `sync ordinals` (live Esplora + Ord reconciliation with authenticated sealed Ord cache)
 - **Asset custody and transfers** — `portfolio inspect|changes`, `asset explain`, `sat list|locate|extract`, `inscription send|salvage`, `rune sendable|send-batch`, `transfer plan|approve|execute|cancel`, `operation list|status`, `grant set|show|revoke`
 - **Addresses, balances, UTXOs & assets:** `address taproot|payment`, `balance`, `utxo list`, `inscription list`, `rune list`, `tx list`
-- **PSBT tools and Shield:** `psbt create|analyze|sign|sign-batch|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, atomic multi-PSBT batch signing under one unlock, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
+- **PSBT tools and Shield:** `psbt create|analyze|sign|sign-batch|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, atomic multi-PSBT batch signing under one unlock, opt-in scoped unconfirmed-change proofs (`--allow-unconfirmed-change`, `--allow-observed-foreign-witness`), Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
 - **Verified partial-sighash sale authorization:** `sale review` and `sale authorize` for verified `0x83` / `0x81` Rune & inscription listings (Taproot key-path and confirmed 2-of-2 Taproot lockbox script-path), with exact disposed-asset manifest verification, minimum proceeds floors, wallet-owned lockbox key-path recovery checks, and full Taproot script-tree disclosure while keeping ordinary `psbt sign` strictly `ALL/DEFAULT`
 - **BIP-322 simple message proofs:** `message sign` (Seed profile) and offline `message verify` (no wallet profile required)
 - **Guardrails & introspection:** `policy show`, `schema [command]` (dynamic CLI + JSON Schema introspection)

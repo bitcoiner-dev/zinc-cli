@@ -624,6 +624,10 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                 sign_inputs: opt_str(args, "sign_inputs")?,
                 sighash: opt_u8(args, "sighash")?,
                 finalize: opt_bool(args, "finalize")?.unwrap_or(false),
+                allow_unconfirmed_change: opt_bool(args, "allow_unconfirmed_change")?
+                    .unwrap_or(false),
+                allow_observed_foreign_witness: opt_bool(args, "allow_observed_foreign_witness")?
+                    .unwrap_or(false),
                 out_file: None,
                 dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
             },
@@ -647,6 +651,13 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                     batch: Some(batch_json),
                     batch_file: None,
                     batch_stdin: false,
+                    allow_unconfirmed_change: opt_bool(args, "allow_unconfirmed_change")?
+                        .unwrap_or(false),
+                    allow_observed_foreign_witness: opt_bool(
+                        args,
+                        "allow_observed_foreign_witness",
+                    )?
+                    .unwrap_or(false),
                     out_file: None,
                     dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
                 },
@@ -1176,7 +1187,7 @@ fn tool_definitions(cli: &Cli) -> Vec<Value> {
         "psbt sign",
         "Sign a policy-compliant PSBT. Requires independent signing authority.",
         object(
-            json!({"psbt":text,"sign_inputs":text,"sighash":sighash,"finalize":flag,"dry_run":flag}),
+            json!({"psbt":text,"sign_inputs":text,"sighash":sighash,"finalize":flag,"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"dry_run":flag}),
             &["psbt"],
         ),
     );
@@ -1195,7 +1206,7 @@ fn tool_definitions(cli: &Cli) -> Vec<Value> {
         "psbt sign-batch",
         "Preflight and sign 1 to 16 PSBTs atomically.",
         object(
-            json!({"entries":{"type":"array","minItems":1,"maxItems":16,"items":entry},"dry_run":flag}),
+            json!({"entries":{"type":"array","minItems":1,"maxItems":16,"items":entry},"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"dry_run":flag}),
             &["entries"],
         ),
     );

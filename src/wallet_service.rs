@@ -495,6 +495,8 @@ pub fn map_wallet_error(message: String) -> AppError {
         || lower == "generic.money_overflow"
         || lower == "generic.parent_resource_limit"
         || lower == "generic.invalid_review_accounts"
+        || lower == "unconfirmed_change.child_mismatch"
+        || lower == "unconfirmed_change.resource_limit"
         || lower.starts_with("parent.")
     {
         return AppError::Invalid(message);
@@ -505,6 +507,7 @@ pub fn map_wallet_error(message: String) -> AppError {
         || lower.starts_with("sale.")
         || lower.starts_with("review.")
         || lower.starts_with("signing.")
+        || lower.starts_with("unconfirmed_change.")
     {
         return AppError::Policy(message);
     }

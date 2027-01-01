@@ -131,11 +131,11 @@ Live inventory commands include a `verification` object with `profile`, `network
   - `analysis` (`AnalysisResult` from Ordinal/Rune Shield), `safe_to_send` (`bool`), `inscription_risk` (`"none" | "low" | "medium" | "high" | "unknown"`), `policy_reasons` (`string[]`), `policy` (`{ safe_to_send, inscription_risk, reasons }`)
   - Live mode (default, without `--offline`) persists updated sync caches and auto-fetches missing `non_witness_utxo` prevouts from Esplora with txid and `witness_utxo` verification.
 - `psbt sign`:
-  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
-  - Auto-fetches missing `non_witness_utxo` prevouts from Esplora (failing closed on mismatch) and excludes wallet-owned return/change outputs from `max_sats_per_tx` and `allowed_recipients`.
+  - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`), optional `unconfirmed_change_authorizations` (`Array<{ anchor, value_sats, policy, parent_txid, parent_wtxid, ancestor_witnesses, used_observed_segwit_v0, used_observed_taproot_keypath, observed_foreign_witness, child_psbt_sha256 }>`, omitted when empty)
+  - Auto-fetches missing `non_witness_utxo` prevouts from Esplora (failing closed on mismatch), excludes wallet-owned return/change outputs from `max_sats_per_tx` and `allowed_recipients`, and supports opt-in `--allow-unconfirmed-change` (strict) / `--allow-unconfirmed-change --allow-observed-foreign-witness` one-shot unconfirmed-change proofs without modifying global classification.
 - `psbt sign-batch`:
-  - `entries` (`Array<{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }>`), `dry_run` (`bool`), `request_sha256` (`hex`)
-  - Resolves missing prevouts from earlier deterministic batch entries first (enabling split + purchase batches) then Esplora, and runs authenticated generic PSBT review for entries with foreign inputs or Rune mints.
+  - `entries` (`Array<{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }>`), `dry_run` (`bool`), `request_sha256` (`hex`), optional `unconfirmed_change_authorizations` (same objects with `entry_id`, omitted when empty)
+  - Resolves missing prevouts from earlier deterministic batch entries first (enabling split + purchase batches) then Esplora, runs authenticated generic PSBT review for entries with foreign inputs or Rune mints, and supports opt-in one-shot unconfirmed-change proofs per entry.
 - `psbt broadcast`:
   - `txid` (`string`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
 - `sale review` / `sale authorize`:

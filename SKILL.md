@@ -119,6 +119,25 @@ zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --out-file /tmp/ba
 
 Each entry is `{ "id": "tx-1", "psbt": "<b64>", "sign_inputs": [0], "finalize": true }`. Live `psbt analyze`, `psbt sign`, and `psbt sign-batch` auto-fetch missing `non_witness_utxo` prevouts from Esplora (verifying txid and `witness_utxo` equality, failing closed on mismatch). In `psbt sign-batch`, entries containing foreign marketplace inputs run `zinc-core`'s authenticated generic PSBT review automatically, and chained split-and-buy batches resolve unconfirmed parent prevouts from earlier entries in the same batch. If any entry fails `SpendingPolicy`, Shield strict mode, or `zinc-core` batch preflight, the entire batch aborts without signing any entry.
 
+### 6b. Opt-In Unconfirmed Wallet Change (`--allow-unconfirmed-change`)
+
+By default, `psbt sign` and `psbt sign-batch` refuse unconfirmed wallet UTXOs because Ord only indexes confirmed outputs. To spend proven-clean unconfirmed wallet change without waiting for a block, opt in explicitly on a per-call basis:
+
+```bash
+# Strict ancestor proofs only (e.g., wallet-only mempool splits or envelope-free single-leaf lockbox ancestors)
+zinc-cli --agent psbt sign --psbt-file /tmp/child.psbt --allow-unconfirmed-change
+
+# Back-to-back marketplace purchases spending change from an unconfirmed 0x83 P2TR/P2WPKH purchase
+zinc-cli --agent psbt sign --psbt-file /tmp/purchase2.psbt --sign-inputs 1 \
+  --allow-unconfirmed-change --allow-observed-foreign-witness
+zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json \
+  --allow-unconfirmed-change --allow-observed-foreign-witness
+```
+
+Security rules:
+- `--allow-observed-foreign-witness` requires `--allow-unconfirmed-change` (exits `2` alone) and explicitly accepts the conditional residual risk that a foreign P2TR key-path input could be mined with a different script-path witness under the same TXID before confirmation.
+- Every authorization binds exact ancestor `(txid, wtxid)` pairs, change outpoint/value/script, and the exact child PSBT, is live-revalidated against Esplora right before signing (catching `unconfirmed_change_witness_changed`), is consumed once, and NEVER promotes the UTXO into global wallet classification or ordinary coin selection.
+
 ### 7. BIP-322 Simple Message Proofs
 
 ```bash

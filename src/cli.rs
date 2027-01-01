@@ -400,6 +400,16 @@ pub enum PsbtAction {
         sighash: Option<u8>,
         #[arg(long)]
         finalize: bool,
+        #[arg(
+            long,
+            help = "Opt in to spending proven-clean unconfirmed wallet change via strict one-shot ancestor proofs (never weakens global UTXO classification)"
+        )]
+        allow_unconfirmed_change: bool,
+        #[arg(
+            long,
+            help = "Requires --allow-unconfirmed-change. Also accept verified observed foreign SegWit v0 / P2TR key-path witnesses on unconfirmed ancestors (conditional on no same-TXID Tapscript witness substitution before confirmation)"
+        )]
+        allow_observed_foreign_witness: bool,
         #[arg(long)]
         out_file: Option<PathBuf>,
         #[arg(
@@ -422,6 +432,16 @@ pub enum PsbtAction {
             help = "Read JSON batch request from stdin (mutually exclusive with --password-stdin)"
         )]
         batch_stdin: bool,
+        #[arg(
+            long,
+            help = "Opt in to spending proven-clean unconfirmed wallet change via strict one-shot ancestor proofs (never weakens global UTXO classification)"
+        )]
+        allow_unconfirmed_change: bool,
+        #[arg(
+            long,
+            help = "Requires --allow-unconfirmed-change. Also accept verified observed foreign SegWit v0 / P2TR key-path witnesses on unconfirmed ancestors (conditional on no same-TXID Tapscript witness substitution before confirmation)"
+        )]
+        allow_observed_foreign_witness: bool,
         #[arg(long, help = "Write signed batch JSON output to file")]
         out_file: Option<PathBuf>,
         #[arg(

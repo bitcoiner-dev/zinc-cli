@@ -141,6 +141,8 @@ pub enum CommandOutput {
         inscription_risk: String,
         policy_reasons: Vec<String>,
         analysis: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unconfirmed_change_authorizations: Vec<Value>,
     },
     PsbtBroadcast {
         txid: String,
@@ -251,6 +253,8 @@ pub enum CommandOutput {
         entries: Value,
         dry_run: bool,
         request_sha256: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unconfirmed_change_authorizations: Vec<Value>,
     },
     SaleAuthorize {
         psbt: String,
@@ -1537,6 +1541,7 @@ impl Presenter for HumanPresenter {
                 dry_run,
                 safe_to_send,
                 inscription_risk,
+                unconfirmed_change_authorizations,
                 ..
             } => {
                 let title = if *dry_run {
@@ -1556,6 +1561,13 @@ impl Presenter for HumanPresenter {
                     if *safe_to_send { "yes" } else { "no" }
                 ));
                 out.push_str(&format!("  {:<12} {}\n", style("Risk").dim(), risk_style));
+                if !unconfirmed_change_authorizations.is_empty() {
+                    out.push_str(&format!(
+                        "  {:<12} {} scoped authorization(s)\n",
+                        style("Unconfirmed").dim(),
+                        unconfirmed_change_authorizations.len()
+                    ));
+                }
                 out.push_str(&format!(
                     "  {:<12} {}\n",
                     style("SHA-256").dim(),
@@ -1601,6 +1613,7 @@ impl Presenter for HumanPresenter {
                 entries,
                 dry_run,
                 request_sha256,
+                unconfirmed_change_authorizations,
             } => {
                 let count = entries.as_array().map_or(0, Vec::len);
                 let title = if *dry_run {
@@ -1614,6 +1627,13 @@ impl Presenter for HumanPresenter {
                     style("Request SHA-256").dim(),
                     request_sha256
                 ));
+                if !unconfirmed_change_authorizations.is_empty() {
+                    out.push_str(&format!(
+                        "  {:<16} {} scoped authorization(s)\n",
+                        style("Unconfirmed").dim(),
+                        unconfirmed_change_authorizations.len()
+                    ));
+                }
                 if let Some(items) = entries.as_array() {
                     for item in items {
                         let id = item.get("id").and_then(Value::as_str).unwrap_or("-");

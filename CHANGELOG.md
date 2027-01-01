@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0] - 2027-01-01
+
+### Added
+- **Opt-in scoped unconfirmed-change signing (`psbt sign` & `psbt sign-batch`, backed by `zinc-core 0.17.4`):**
+  - Upgraded core dependency to `zinc-core = "=0.17.4"`.
+  - Added two explicit, opt-in risk-acceptance flags to `psbt sign` and `psbt sign-batch` (and MCP `psbt_sign` / `psbt_sign_batch`):
+    - `--allow-unconfirmed-change`: enables strict one-shot ancestor proofs (`UnconfirmedChangeWitnessPolicy::Strict`) for spending proven-clean unconfirmed wallet change (such as wallet mempool splits or ancestors with empty-witness legacy / complete single-leaf envelope-free Taproot script-path foreign inputs). Refuses foreign SegWit v0 / P2TR key-path ancestors with `unconfirmed_change_envelope_capable`.
+    - `--allow-unconfirmed-change --allow-observed-foreign-witness`: explicitly accepts verified observed foreign SegWit v0 / P2TR key-path witnesses (`UnconfirmedChangeWitnessPolicy::ObservedForeignWitness`), enabling back-to-back marketplace purchases spending unconfirmed change from a prior `0x83` purchase while still refusing observed Tapscript envelopes (including Ord `pointer` reveals) and Rune/rare-sat/inscription routes into the change output. Passing `--allow-observed-foreign-witness` without `--allow-unconfirmed-change` fails immediately with `invalid_input` (exit `2`).
+  - Default `psbt sign` and `psbt sign-batch` behavior is unchanged: unclassified unconfirmed wallet inputs continue to fail closed.
+  - Every unconfirmed-change authorization is cryptographically bound to exact ancestor `(txid, wtxid)` pairs, change `(outpoint, value, script_pubkey)`, and exact child PSBT + `SignOptions`, live-revalidated against Esplora immediately before signing (`revalidate`), consumed once by value, and never persisted or promoted into global `classified_outpoints` or ordinary coin selection.
+  - Added optional `unconfirmed_change_authorizations` audit metadata array to `psbt sign` and `psbt sign-batch` responses (omitted when unused) and structured exit-`14` policy error codes (`unconfirmed_change_envelope_capable`, `unconfirmed_change_witness_changed`, `unconfirmed_change_protected`, `unconfirmed_change_foreign_sats`, `unconfirmed_change_rune_route`, `unconfirmed_change_stale`, `unconfirmed_change_no_longer_pending`, `unconfirmed_change_unavailable`) with actionable hints.
+
 ## [0.7.1] - 2027-01-01
 
 ### Fixed

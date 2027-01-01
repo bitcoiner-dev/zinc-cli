@@ -236,6 +236,29 @@ zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --out-file /tmp/ba
 
 For entries with foreign inputs (such as marketplace purchases or 2-entry split + purchase batches), `psbt sign-batch` resolves earlier batch parent prevouts locally before falling back to Esplora and runs `zinc-core`'s authenticated generic PSBT review automatically. If any entry violates `SpendingPolicy`, Ordinal/Rune Shield strict mode, or `zinc-core` batch preflight, the command aborts atomically and signs zero entries.
 
+### Spending Proven-Clean Unconfirmed Wallet Change (`--allow-unconfirmed-change`)
+
+By default, `psbt sign` and `psbt sign-batch` refuse to spend unconfirmed wallet UTXOs. To spend unconfirmed wallet change (e.g., from a mempool split or a prior unconfirmed marketplace purchase) while preserving strict global classification:
+
+```bash
+# Strict ancestor proofs only (wallet-only splits or strict CPFP foreign inputs)
+zinc-cli --agent psbt sign --psbt-file /tmp/child.psbt --allow-unconfirmed-change --dry-run
+zinc-cli --agent psbt sign --psbt-file /tmp/child.psbt --allow-unconfirmed-change --finalize
+
+# Also accept verified observed foreign SegWit v0 / P2TR key-path witnesses on unconfirmed ancestors
+zinc-cli --agent psbt sign \
+  --psbt-file /tmp/purchase2.psbt --sign-inputs 1 \
+  --allow-unconfirmed-change --allow-observed-foreign-witness
+
+zinc-cli --agent psbt sign-batch \
+  --batch-file /tmp/batch.json \
+  --allow-unconfirmed-change --allow-observed-foreign-witness
+```
+
+- `--allow-unconfirmed-change` alone refuses foreign P2WPKH or P2TR key-path ancestors (`unconfirmed_change_envelope_capable`).
+- `--allow-observed-foreign-witness` requires `--allow-unconfirmed-change` (fails with exit `2` alone) and explicitly accepts conditional observed-witness evidence for foreign SegWit v0 / P2TR key-path inputs (observed Tapscript envelopes and Rune/rare-sat/inscription routes into change remain refused under all policies).
+- Authorizations are live-revalidated against Esplora immediately before signing, consumed once, surfaced under `unconfirmed_change_authorizations`, and never promoted into global `classified_outpoints` or ordinary coin selection.
+
 ## 5b) Verified Sale Authorization (`sale review` & `sale authorize`)
 
 Ordinary `psbt sign` and `--policy-mode strict` remain strictly `ALL/DEFAULT` for wallet-signed inputs. For verified partial-sighash (`0x83` `SIGHASH_SINGLE|ANYONECANPAY` or `0x81` `SIGHASH_ALL|ANYONECANPAY`) Rune or inscription listings—both Taproot key-path and confirmed 2-of-2 Taproot lockbox script-path—use `sale review` and `sale authorize`:

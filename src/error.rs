@@ -221,6 +221,22 @@ impl AppError {
                     "sale_lockbox_unsafe".to_string()
                 } else if lower.contains("sale disposal acknowledgment") {
                     "sale_ack_required".to_string()
+                } else if lower == "unconfirmed_change.witness_changed" {
+                    "unconfirmed_change_witness_changed".to_string()
+                } else if lower == "unconfirmed_change.envelope_capable_input" {
+                    "unconfirmed_change_envelope_capable".to_string()
+                } else if lower == "unconfirmed_change.protected" {
+                    "unconfirmed_change_protected".to_string()
+                } else if lower == "unconfirmed_change.foreign_sats" {
+                    "unconfirmed_change_foreign_sats".to_string()
+                } else if lower == "unconfirmed_change.rune_route" {
+                    "unconfirmed_change_rune_route".to_string()
+                } else if lower == "unconfirmed_change.stale" {
+                    "unconfirmed_change_stale".to_string()
+                } else if lower == "unconfirmed_change.no_longer_pending" {
+                    "unconfirmed_change_no_longer_pending".to_string()
+                } else if lower == "unconfirmed_change.provenance_unavailable" {
+                    "unconfirmed_change_unavailable".to_string()
                 } else {
                     "policy_blocked".to_string()
                 }
@@ -301,9 +317,40 @@ impl AppError {
                     .to_string(),
             ),
             Self::Policy(msg) => {
-                if msg.to_ascii_lowercase().contains("spending policy") {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("spending policy") {
                     Some(
                         "Review active spending guardrails with 'zinc-cli policy show'. Spending policy limits cannot be bypassed with '--policy-mode warn'."
+                            .to_string(),
+                    )
+                } else if lower == "unconfirmed_change.envelope_capable_input" {
+                    Some(
+                        "An unconfirmed ancestor spends a foreign SegWit/Taproot input that strict proofs cannot unconditionally exclude from carrying an inscription envelope. Wait for 1 confirmation, or pass '--allow-unconfirmed-change --allow-observed-foreign-witness' if you accept the conditional observed-witness risk."
+                            .to_string(),
+                    )
+                } else if lower == "unconfirmed_change.witness_changed" {
+                    Some(
+                        "An unconfirmed ancestor changed its witness (WTXID) under the same TXID before signing. Do not blindly retry; inspect the mempool transaction or wait for confirmation."
+                            .to_string(),
+                    )
+                } else if lower == "unconfirmed_change.protected"
+                    || lower == "unconfirmed_change.foreign_sats"
+                    || lower == "unconfirmed_change.rune_route"
+                {
+                    Some(
+                        "The unconfirmed change output cannot be proven free of inscriptions, rare sats, or runes. Wait for 1 confirmation and run 'sync ordinals'."
+                            .to_string(),
+                    )
+                } else if lower == "unconfirmed_change.no_longer_pending"
+                    || lower == "unconfirmed_change.stale"
+                {
+                    Some(
+                        "The unconfirmed change output confirmed, was spent, or the chain tip changed before signing. Resync and retry."
+                            .to_string(),
+                    )
+                } else if lower == "unconfirmed_change.provenance_unavailable" {
+                    Some(
+                        "Esplora or Ord provenance for the unconfirmed ancestor could not be verified. Check 'zinc-cli doctor' or wait for 1 confirmation."
                             .to_string(),
                     )
                 } else {
@@ -521,6 +568,65 @@ mod tests {
         assert_eq!(index_lag.code(), "ord_index_lag");
         assert!(index_lag.retryable());
         assert!(index_lag.hint().unwrap().contains("lagging"));
+    }
+
+    #[test]
+    fn unconfirmed_change_policy_codes_and_hints_are_structured() {
+        let cases = [
+            (
+                "unconfirmed_change.witness_changed",
+                "unconfirmed_change_witness_changed",
+            ),
+            (
+                "unconfirmed_change.envelope_capable_input",
+                "unconfirmed_change_envelope_capable",
+            ),
+            (
+                "unconfirmed_change.protected",
+                "unconfirmed_change_protected",
+            ),
+            (
+                "unconfirmed_change.foreign_sats",
+                "unconfirmed_change_foreign_sats",
+            ),
+            (
+                "unconfirmed_change.rune_route",
+                "unconfirmed_change_rune_route",
+            ),
+            ("unconfirmed_change.stale", "unconfirmed_change_stale"),
+            (
+                "unconfirmed_change.no_longer_pending",
+                "unconfirmed_change_no_longer_pending",
+            ),
+            (
+                "unconfirmed_change.provenance_unavailable",
+                "unconfirmed_change_unavailable",
+            ),
+        ];
+        for (raw, expected_code) in cases {
+            let err = crate::wallet_service::map_wallet_error(raw.to_string());
+            assert_eq!(err.exit_code(), 14, "raw={raw}");
+            assert_eq!(err.tag(), "policy", "raw={raw}");
+            assert_eq!(err.code(), expected_code, "raw={raw}");
+            assert!(err.hint().is_some(), "expected hint for {raw}");
+        }
+
+        let env_err = crate::wallet_service::map_wallet_error(
+            "unconfirmed_change.envelope_capable_input".to_string(),
+        );
+        assert!(env_err
+            .hint()
+            .unwrap()
+            .contains("--allow-observed-foreign-witness"));
+
+        for invalid_raw in [
+            "unconfirmed_change.child_mismatch",
+            "unconfirmed_change.resource_limit",
+        ] {
+            let err = crate::wallet_service::map_wallet_error(invalid_raw.to_string());
+            assert_eq!(err.exit_code(), 2, "raw={invalid_raw}");
+            assert_eq!(err.code(), "invalid_input", "raw={invalid_raw}");
+        }
     }
 
     #[test]

@@ -15,14 +15,17 @@ use crate::{load_wallet_session, persist_wallet_session, service_config};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bitcoin::psbt::Psbt;
-use bitcoin::{Transaction, Txid};
+use bitcoin::{OutPoint, Transaction, Txid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::time::Duration;
 use zinc_core::ordinals::shield::{AnalysisResult, WarningLevel};
 use zinc_core::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
+use zinc_core::unconfirmed_change::{
+    UnconfirmedChangeWitnessPolicy, VerifiedUnconfirmedChangeAuthorization,
+};
 use zinc_core::{CreatePsbtRequest, SignOptions, ZincWallet};
 
 const MAX_BATCH_INPUT_BYTES: usize = 512 * 1024;
@@ -210,9 +213,15 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sign_inputs,
             sighash,
             finalize,
+            allow_unconfirmed_change,
+            allow_observed_foreign_witness,
             out_file,
             dry_run,
         } => {
+            let unconfirmed_policy = resolve_unconfirmed_change_policy(
+                *allow_unconfirmed_change,
+                *allow_observed_foreign_witness,
+            )?;
             let source = resolve_psbt_source(psbt.as_deref(), psbt_file.as_deref(), *psbt_stdin)?;
             let mut session = load_wallet_session(cli)?;
             session.require_seed_mode()?;
@@ -251,20 +260,6 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             )?;
             enforce_policy_mode(cli, &policy)?;
 
-            if *dry_run {
-                let psbt_sha256 = compute_psbt_sha256(&source);
-                return Ok(CommandOutput::PsbtSign {
-                    psbt: source,
-                    psbt_sha256,
-                    dry_run: true,
-                    safe_to_send: policy.safe_to_send,
-                    inscription_risk: policy.inscription_risk.to_string(),
-                    policy_reasons: policy.policy_reasons.clone(),
-                    analysis,
-                });
-            }
-
-            crate::transfer::check_reservations(cli, &source)?;
             let options = SignOptions {
                 sign_inputs: if sign_input_indices.is_empty() {
                     None
@@ -275,10 +270,64 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 sighash: *sighash,
                 finalize: *finalize,
             };
-            let signed = session
-                .wallet
-                .sign_psbt(&source, Some(options))
-                .map_err(map_wallet_error)?;
+            let timeout_secs = cli.network_timeout_secs.max(1);
+            let esplora_url = session.runtime_esplora_url.clone();
+            let ord_url = session.runtime_ord_url.clone();
+            let mut unconfirmed_auths = match unconfirmed_policy {
+                Some(witness_policy) => {
+                    authorize_unconfirmed_wallet_inputs(
+                        &session.wallet,
+                        &source,
+                        Some(&options),
+                        witness_policy,
+                        &HashMap::new(),
+                        &ord_url,
+                        &esplora_url,
+                        timeout_secs,
+                    )
+                    .await?
+                }
+                None => Vec::new(),
+            };
+            let unconfirmed_auth_metadata: Vec<Value> = unconfirmed_auths
+                .iter()
+                .map(|auth| unconfirmed_authorization_metadata(auth, None))
+                .collect();
+
+            if *dry_run {
+                let psbt_sha256 = compute_psbt_sha256(&source);
+                return Ok(CommandOutput::PsbtSign {
+                    psbt: source,
+                    psbt_sha256,
+                    dry_run: true,
+                    safe_to_send: policy.safe_to_send,
+                    inscription_risk: policy.inscription_risk.to_string(),
+                    policy_reasons: policy.policy_reasons.clone(),
+                    analysis,
+                    unconfirmed_change_authorizations: unconfirmed_auth_metadata,
+                });
+            }
+
+            crate::transfer::check_reservations(cli, &source)?;
+            if !unconfirmed_auths.is_empty() {
+                revalidate_unconfirmed_authorizations(
+                    &mut unconfirmed_auths,
+                    &esplora_url,
+                    timeout_secs,
+                )
+                .await?;
+            }
+            let signed = if unconfirmed_auths.is_empty() {
+                session
+                    .wallet
+                    .sign_psbt(&source, Some(options))
+                    .map_err(map_wallet_error)?
+            } else {
+                session
+                    .wallet
+                    .sign_psbt_with_unconfirmed_change(&source, Some(options), unconfirmed_auths)
+                    .map_err(map_wallet_error)?
+            };
             let psbt_sha256 = compute_psbt_sha256(&signed);
 
             if let Some(path) = out_file {
@@ -293,15 +342,22 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 inscription_risk: policy.inscription_risk.to_string(),
                 policy_reasons: policy.policy_reasons.clone(),
                 analysis,
+                unconfirmed_change_authorizations: unconfirmed_auth_metadata,
             })
         }
         PsbtAction::SignBatch {
             batch,
             batch_file,
             batch_stdin,
+            allow_unconfirmed_change,
+            allow_observed_foreign_witness,
             out_file,
             dry_run,
         } => {
+            let unconfirmed_policy = resolve_unconfirmed_change_policy(
+                *allow_unconfirmed_change,
+                *allow_observed_foreign_witness,
+            )?;
             let raw_json =
                 resolve_batch_json_source(batch.as_deref(), batch_file.as_deref(), *batch_stdin)?;
             let entries = parse_cli_batch_entries(&raw_json)?;
@@ -315,8 +371,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             let mut batch_entries = Vec::with_capacity(entries.len());
             let mut policy_by_id = Vec::with_capacity(entries.len());
             let mut batch_parent_txs: HashMap<Txid, Transaction> = HashMap::new();
+            let mut all_unconfirmed_auths: Vec<VerifiedUnconfirmedChangeAuthorization> = Vec::new();
+            let mut unconfirmed_auth_metadata: Vec<Value> = Vec::new();
 
-            let ord_client = ord_client_for_url(&session.runtime_ord_url);
+            let ord_url = session.runtime_ord_url.clone();
+            let ord_client = ord_client_for_url(&ord_url);
             let esplora_url = session.runtime_esplora_url.clone();
             let timeout_secs = cli.network_timeout_secs.max(1);
 
@@ -349,12 +408,6 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 )
                 .await?;
 
-                if let Some(parent_tx) =
-                    deterministic_batch_parent_tx(&enriched_psbt, &session.wallet)
-                {
-                    batch_parent_txs.insert(parent_tx.compute_txid(), parent_tx);
-                }
-
                 let entry = PsbtSigningEntryV1 {
                     id: item.id.clone(),
                     psbt: enriched_psbt.trim().to_string(),
@@ -372,15 +425,42 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     parent_evidence: None,
                 };
 
+                let entry_auths = match unconfirmed_policy {
+                    Some(witness_policy) => {
+                        authorize_unconfirmed_wallet_inputs(
+                            &session.wallet,
+                            &entry.psbt,
+                            Some(&entry.options),
+                            witness_policy,
+                            &batch_parent_txs,
+                            &ord_url,
+                            &esplora_url,
+                            timeout_secs,
+                        )
+                        .await?
+                    }
+                    None => Vec::new(),
+                };
+
+                if let Some(parent_tx) =
+                    deterministic_batch_parent_tx(&enriched_psbt, &session.wallet)
+                {
+                    batch_parent_txs.insert(parent_tx.compute_txid(), parent_tx);
+                }
+
                 let scope = item.sign_inputs.as_deref().filter(|v| !v.is_empty());
 
                 // Run zinc-core's authenticated generic PSBT review for entries with foreign
                 // inputs or rune mints so `preflight_psbt_batch_plan` has verified foreign
                 // Rune/inscription/rare-sat proofs instead of failing with `generic.review_required`.
-                let (mut typed_analysis, policy) = match session
-                    .wallet
-                    .capture_generic_psbt_review(&entry)
-                {
+                let capture_result = if entry_auths.is_empty() {
+                    session.wallet.capture_generic_psbt_review(&entry)
+                } else {
+                    session
+                        .wallet
+                        .capture_generic_psbt_review_with_unconfirmed_change(&entry, &entry_auths)
+                };
+                let (mut typed_analysis, policy) = match capture_result {
                     Ok(capture) => {
                         let resolved = tokio::time::timeout(
                             Duration::from_secs(timeout_secs),
@@ -431,6 +511,13 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     false,
                 )?;
                 enforce_policy_mode(cli, &policy)?;
+                for auth in &entry_auths {
+                    unconfirmed_auth_metadata.push(unconfirmed_authorization_metadata(
+                        auth,
+                        Some(entry.id.as_str()),
+                    ));
+                }
+                all_unconfirmed_auths.extend(entry_auths);
                 policy_by_id.push((entry.id.clone(), entry.psbt.clone(), policy));
                 batch_entries.push(entry);
             }
@@ -440,10 +527,20 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 entries: batch_entries,
                 review: None,
             };
-            let plan = session
-                .wallet
-                .preflight_psbt_batch_plan(&batch_req)
-                .map_err(map_wallet_error)?;
+            let plan = if all_unconfirmed_auths.is_empty() {
+                session
+                    .wallet
+                    .preflight_psbt_batch_plan(&batch_req)
+                    .map_err(map_wallet_error)?
+            } else {
+                session
+                    .wallet
+                    .preflight_psbt_batch_plan_with_unconfirmed_change(
+                        &batch_req,
+                        &all_unconfirmed_auths,
+                    )
+                    .map_err(map_wallet_error)?
+            };
 
             if *dry_run {
                 let preview_entries: Vec<PsbtSignBatchEntryOutput> = policy_by_id
@@ -466,14 +563,31 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     })?,
                     dry_run: true,
                     request_sha256: plan.request_sha256,
+                    unconfirmed_change_authorizations: unconfirmed_auth_metadata,
                 });
             }
 
+            if !all_unconfirmed_auths.is_empty() {
+                revalidate_unconfirmed_authorizations(
+                    &mut all_unconfirmed_auths,
+                    &esplora_url,
+                    timeout_secs,
+                )
+                .await?;
+            }
+
             batch_req.review = Some(plan.review_binding());
-            let signed_entries = session
-                .wallet
-                .sign_psbt_batch(&batch_req)
-                .map_err(map_wallet_error)?;
+            let signed_entries = if all_unconfirmed_auths.is_empty() {
+                session
+                    .wallet
+                    .sign_psbt_batch(&batch_req)
+                    .map_err(map_wallet_error)?
+            } else {
+                session
+                    .wallet
+                    .sign_psbt_batch_with_unconfirmed_change(&batch_req, all_unconfirmed_auths)
+                    .map_err(map_wallet_error)?
+            };
 
             let mut output_entries = Vec::with_capacity(signed_entries.len());
             for (signed, (_, _, policy)) in signed_entries.into_iter().zip(policy_by_id) {
@@ -492,11 +606,15 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 AppError::Internal(format!("failed to serialize signed batch: {e}"))
             })?;
             if let Some(path) = out_file {
-                let pretty = serde_json::to_string_pretty(&json!({
+                let mut payload = json!({
                     "entries": &entries_value,
                     "request_sha256": &plan.request_sha256
-                }))
-                .map_err(|e| {
+                });
+                if !unconfirmed_auth_metadata.is_empty() {
+                    payload["unconfirmed_change_authorizations"] =
+                        json!(&unconfirmed_auth_metadata);
+                }
+                let pretty = serde_json::to_string_pretty(&payload).map_err(|e| {
                     AppError::Internal(format!("failed to format batch output file: {e}"))
                 })?;
                 maybe_write_text(Some(&path.display().to_string()), &pretty)?;
@@ -507,6 +625,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 entries: entries_value,
                 dry_run: false,
                 request_sha256: plan.request_sha256,
+                unconfirmed_change_authorizations: unconfirmed_auth_metadata,
             })
         }
         PsbtAction::Broadcast {
@@ -576,6 +695,150 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             })
         }
     }
+}
+
+pub(crate) fn resolve_unconfirmed_change_policy(
+    allow_unconfirmed_change: bool,
+    allow_observed_foreign_witness: bool,
+) -> Result<Option<UnconfirmedChangeWitnessPolicy>, AppError> {
+    if allow_observed_foreign_witness && !allow_unconfirmed_change {
+        return Err(AppError::Invalid(
+            "--allow-observed-foreign-witness requires --allow-unconfirmed-change".to_string(),
+        ));
+    }
+    if !allow_unconfirmed_change {
+        return Ok(None);
+    }
+    if allow_observed_foreign_witness {
+        Ok(Some(UnconfirmedChangeWitnessPolicy::ObservedForeignWitness))
+    } else {
+        Ok(Some(UnconfirmedChangeWitnessPolicy::Strict))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_unconfirmed_wallet_inputs(
+    wallet: &ZincWallet,
+    psbt_base64: &str,
+    options: Option<&SignOptions>,
+    policy: UnconfirmedChangeWitnessPolicy,
+    batch_parent_txs: &HashMap<Txid, Transaction>,
+    ord_url: &str,
+    esplora_url: &str,
+    timeout_secs: u64,
+) -> Result<Vec<VerifiedUnconfirmedChangeAuthorization>, AppError> {
+    let bytes = B64
+        .decode(psbt_base64.trim())
+        .map_err(|e| AppError::Invalid(format!("Invalid base64: {e}")))?;
+    let psbt =
+        Psbt::deserialize(&bytes).map_err(|e| AppError::Invalid(format!("Invalid PSBT: {e}")))?;
+
+    let unconfirmed_wallet_outpoints: HashSet<OutPoint> = wallet
+        .list_utxos()
+        .into_iter()
+        .filter(|u| !u.confirmed)
+        .filter_map(|u| {
+            let txid = u.txid.parse::<Txid>().ok()?;
+            Some(OutPoint::new(txid, u.vout))
+        })
+        .collect();
+
+    if unconfirmed_wallet_outpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let selected_scope = options
+        .and_then(|o| o.sign_inputs.as_deref())
+        .filter(|v| !v.is_empty());
+
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+        if selected_scope.is_some_and(|scope| !scope.contains(&idx)) {
+            continue;
+        }
+        let outpoint = txin.previous_output;
+        if batch_parent_txs.contains_key(&outpoint.txid) {
+            continue;
+        }
+        if unconfirmed_wallet_outpoints.contains(&outpoint) && seen.insert(outpoint) {
+            targets.push(outpoint);
+        }
+    }
+
+    let mut authorizations = Vec::with_capacity(targets.len());
+    for anchor in targets {
+        let capture = wallet
+            .capture_unconfirmed_change_authorization(anchor, psbt_base64, options, policy)
+            .map_err(map_wallet_error)?;
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            capture.resolve(ord_url, esplora_url),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Network(format!(
+                "unconfirmed-change provenance resolution for {anchor} timed out after {timeout_secs}s"
+            ))
+        })?
+        .map_err(map_wallet_error)?;
+        authorizations.push(resolved);
+    }
+    Ok(authorizations)
+}
+
+async fn revalidate_unconfirmed_authorizations(
+    authorizations: &mut [VerifiedUnconfirmedChangeAuthorization],
+    esplora_url: &str,
+    timeout_secs: u64,
+) -> Result<(), AppError> {
+    for auth in authorizations {
+        let anchor = auth.anchor();
+        tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            auth.revalidate(esplora_url),
+        )
+        .await
+        .map_err(|_| {
+            AppError::Network(format!(
+                "unconfirmed-change revalidation for {anchor} timed out after {timeout_secs}s"
+            ))
+        })?
+        .map_err(map_wallet_error)?;
+    }
+    Ok(())
+}
+
+fn unconfirmed_authorization_metadata(
+    auth: &VerifiedUnconfirmedChangeAuthorization,
+    entry_id: Option<&str>,
+) -> Value {
+    let policy = match auth.policy() {
+        UnconfirmedChangeWitnessPolicy::Strict => "strict",
+        UnconfirmedChangeWitnessPolicy::ObservedSegwitV0 => "observed_segwit_v0",
+        UnconfirmedChangeWitnessPolicy::ObservedForeignWitness => "observed_foreign_witness",
+    };
+    let ancestor_witnesses: serde_json::Map<String, Value> = auth
+        .ancestor_witnesses()
+        .iter()
+        .map(|(txid, wtxid)| (txid.to_string(), json!(wtxid.to_string())))
+        .collect();
+    let mut obj = json!({
+        "anchor": auth.anchor().to_string(),
+        "value_sats": auth.value_sats(),
+        "policy": policy,
+        "parent_txid": auth.parent_txid().to_string(),
+        "parent_wtxid": auth.parent_wtxid().to_string(),
+        "ancestor_witnesses": ancestor_witnesses,
+        "used_observed_segwit_v0": auth.used_observed_segwit_v0(),
+        "used_observed_taproot_keypath": auth.used_observed_taproot_keypath(),
+        "observed_foreign_witness": auth.is_observed_foreign_witness(),
+        "child_psbt_sha256": auth.child_psbt_sha256_hex(),
+    });
+    if let Some(id) = entry_id {
+        obj["entry_id"] = json!(id);
+    }
+    obj
 }
 
 pub(crate) fn compute_psbt_sha256(psbt_base64: &str) -> String {
@@ -1794,5 +2057,27 @@ mod tests {
             !signed_purchase.inputs[1].partial_sigs.is_empty(),
             "purchase input #1 should have buyer partial signature"
         );
+    }
+
+    #[test]
+    fn resolve_unconfirmed_change_policy_enforces_explicit_tiers() {
+        use super::resolve_unconfirmed_change_policy;
+        use zinc_core::unconfirmed_change::UnconfirmedChangeWitnessPolicy;
+
+        assert_eq!(
+            resolve_unconfirmed_change_policy(false, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_unconfirmed_change_policy(true, false).unwrap(),
+            Some(UnconfirmedChangeWitnessPolicy::Strict)
+        );
+        assert_eq!(
+            resolve_unconfirmed_change_policy(true, true).unwrap(),
+            Some(UnconfirmedChangeWitnessPolicy::ObservedForeignWitness)
+        );
+        let err = resolve_unconfirmed_change_policy(false, true).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.code(), "invalid_input");
     }
 }

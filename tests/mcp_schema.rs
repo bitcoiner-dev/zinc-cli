@@ -74,18 +74,26 @@ fn registry_describes_conditional_effects_and_transfer_contracts() {
     let spec = &cmd("transfer plan")["request_schema"];
     assert_eq!(spec["oneOf"].as_array().unwrap().len(), 6);
     assert_eq!(spec["additionalProperties"], false);
-    for name in [
-        "asset explain",
-        "portfolio inspect",
-        "sat extract",
-        "inscription send",
-        "rune sendable",
-        "transfer plan",
-        "transfer execute",
-        "operation status",
+    for (name, field) in [
+        ("asset explain", "carriers"),
+        ("portfolio inspect", "snapshot_id"),
+        ("sat extract", "safe_to_send"),
+        ("inscription send", "safe_to_send"),
+        ("rune sendable", "runes"),
+        ("transfer plan", "review_hash"),
+        ("transfer execute", "plan_id"),
+        ("operation status", "state"),
     ] {
         let result = &cmd(name)["result_schema"];
         assert_eq!(result["type"], "object", "{name}");
-        assert!(!result["required"].as_array().unwrap().is_empty());
+        let required = result["required"].as_array().unwrap();
+        assert!(
+            required.iter().any(|key| key == field),
+            "{name} must require {field}"
+        );
+        assert!(
+            result["properties"].get(field).is_some(),
+            "{name} must define {field}"
+        );
     }
 }

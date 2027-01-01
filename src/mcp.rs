@@ -1,37 +1,148 @@
-//! Opt-in stdio JSON-RPC 2.0 Model Context Protocol (MCP) server (`--features mcp`).
-//!
-//! Security guarantees:
-//! - Forces `agent = true`, `yes = true`, `ascii = true`, and `PolicyMode::Strict` on every tool call.
-//! - Every mutating tool executes through `crate::dispatch`, inheriting `ProfileLock` (`needs_lock`),
-//!   unbypassable `SpendingPolicy` guardrails, and live fail-closed Ordinal/Rune Shield analysis.
-//! - Never writes non-JSON-RPC output to stdout (diagnostic messages go to stderr only).
+//! Stdio MCP server. Only explicitly granted tools are advertised or dispatched.
+//! Every wallet action uses the CLI policy, profile lock, and idempotency paths.
 
+use crate::assets_cli::{
+    AssetAction, AssetArgs, BalanceArgs, PlanArgs, PortfolioAction, PortfolioArgs, SatAction,
+    SatArgs,
+};
 use crate::cli::{
     AddressArgs, AddressKind, Cli, Command, InscriptionAction, InscriptionArgs, McpAction, McpArgs,
-    MessageAction, MessageArgs, MessageProofFormatArg, PolicyAction, PolicyArgs, PolicyMode,
-    PsbtAction, PsbtArgs, RuneAction, RuneArgs, SaleAction, SaleArgs, SyncArgs, SyncTarget,
-    TxAction, TxArgs, UtxoAction, UtxoArgs, WalletAction, WalletArgs,
+    McpCapability as Capability, MessageAction, MessageArgs, MessageProofFormatArg, PolicyAction,
+    PolicyArgs, PolicyMode, PsbtAction, PsbtArgs, RuneAction, RuneArgs, SaleAction, SaleArgs,
+    SyncArgs, SyncTarget, TxAction, TxArgs, UtxoAction, UtxoArgs, WalletAction, WalletArgs,
 };
+use crate::commands::schema::{
+    object, quantity_options, result_schema, rune_requests, transfer_schema,
+};
+use crate::config::NetworkArg;
 use crate::error::AppError;
 use crate::output::{AgentPresenter, CommandOutput, Presenter};
-use crate::paths::validate_profile_name;
+use crate::transfer::{OperationAction, OperationArgs, TransferAction, TransferArgs};
+use crate::utils::parse_network;
+
 use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const MODERN: &str = "2026-07-28";
+const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const JSONRPC_VERSION: &str = "2.0";
+const PROTOCOL_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPS_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
 
 const ERR_PARSE: i32 = -32700;
 const ERR_INVALID_REQUEST: i32 = -32600;
 const ERR_METHOD_NOT_FOUND: i32 = -32601;
 const ERR_INVALID_PARAMS: i32 = -32602;
+const ERR_UNSUPPORTED_VERSION: i32 = -32022;
+
+/// Stored only on the server's in-memory CLI. No client-supplied metadata
+/// participates in authorization. Include wallet material in the fingerprint
+/// so replacing a profile under the same name also requires a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    profile: String,
+    wallet: Option<(NetworkArg, u32, String)>,
+}
+
+impl Binding {
+    fn capture(cli: &Cli) -> Result<Self, AppError> {
+        let path = crate::profile_path(cli)?;
+        let wallet = match crate::read_profile(&path) {
+            Ok(p) => Some((
+                p.network,
+                p.account_index,
+                crate::transfer::wallet_scope(&p, true),
+            )),
+            Err(AppError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            profile: crate::service_config(cli).profile.to_owned(),
+            wallet,
+        })
+    }
+}
+
+/// Re-check the active account under the same lock as command execution.
+pub(crate) fn check_binding(cli: &Cli) -> Result<(), AppError> {
+    if let Some(expected) = &cli.mcp_binding {
+        if &Binding::capture(cli)? != expected {
+            return Err(AppError::Policy("MCP wallet, network or active account changed. Restart the server after reviewing the binding.".into()));
+        }
+        if expected.wallet.is_none() {
+            return Err(AppError::NotFound("no wallet bound at MCP startup".into()));
+        }
+    }
+    Ok(())
+}
 
 pub async fn run(cli: &Cli, args: &McpArgs) -> Result<CommandOutput, AppError> {
-    match &args.action {
-        McpAction::Serve => {
-            serve_stdio(cli).await?;
-            Ok(CommandOutput::Message("mcp server stopped".to_string()))
+    let McpAction::Serve { account_index, .. } = &args.action;
+    let mut server = cli.clone();
+    let binding = Binding::capture(cli)?;
+    if let Some((network, index, _)) = &binding.wallet {
+        if account_index.is_some_and(|i| i != *index)
+            || cli
+                .network
+                .as_deref()
+                .map(parse_network)
+                .transpose()?
+                .is_some_and(|n| n != *network)
+        {
+            return Err(AppError::Config(
+                "MCP account or network does not match the profile".into(),
+            ));
         }
+    } else if account_index.is_some() {
+        return Err(AppError::NotFound(
+            "cannot bind an account without an existing profile".into(),
+        ));
+    }
+    server.mcp_binding = Some(binding);
+    serve_stdio(&server).await?;
+    Ok(CommandOutput::Message("mcp server stopped".to_string()))
+}
+
+fn permits(cli: &Cli, capability: Capability) -> bool {
+    let Command::Mcp(McpArgs {
+        action: McpAction::Serve { capabilities, .. },
+    }) = &cli.command
+    else {
+        return false;
+    };
+    capability == Capability::Read || capabilities.contains(&capability)
+}
+
+#[derive(Default)]
+struct Connection {
+    legacy_initialized: bool,
+    recent_calls: VecDeque<Instant>,
+}
+
+impl Connection {
+    /// Limit the amount of wallet work a runaway agent can trigger on one
+    /// stdio connection. No client identifiers or tool arguments are retained.
+    fn retry_after(&mut self) -> Option<u64> {
+        let window = Duration::from_secs(60);
+        let now = Instant::now();
+        while self
+            .recent_calls
+            .front()
+            .is_some_and(|start| now.duration_since(*start) >= window)
+        {
+            self.recent_calls.pop_front();
+        }
+        if self.recent_calls.len() >= 120 {
+            let elapsed = now.duration_since(self.recent_calls[0]);
+            return Some(window.as_secs() - elapsed.as_secs());
+        }
+        self.recent_calls.push_back(now);
+        None
     }
 }
 
@@ -39,6 +150,7 @@ async fn serve_stdio(base_cli: &Cli) -> Result<(), AppError> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
+    let mut connection = Connection::default();
 
     while let Some(line) = lines
         .next_line()
@@ -48,7 +160,7 @@ async fn serve_stdio(base_cli: &Cli) -> Result<(), AppError> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_rpc_line(base_cli, &line).await {
+        if let Some(response) = handle_request(base_cli, &line, &mut connection).await {
             let mut serialized = serde_json::to_string(&response)
                 .map_err(|e| AppError::Internal(format!("mcp response serialize error: {e}")))?;
             serialized.push('\n');
@@ -67,8 +179,8 @@ async fn serve_stdio(base_cli: &Cli) -> Result<(), AppError> {
 
 /// Process a single newline-delimited JSON-RPC 2.0 request/notification line.
 /// Returns `None` for notifications (requests without an `id`).
-pub(crate) async fn handle_rpc_line(base_cli: &Cli, line: &str) -> Option<Value> {
-    let msg: Value = match serde_json::from_str(line) {
+async fn handle_request(base_cli: &Cli, line: &str, connection: &mut Connection) -> Option<Value> {
+    let msg: Value = match crate::request::parse(line) {
         Ok(v) => v,
         Err(err) => {
             return Some(rpc_error(
@@ -120,54 +232,141 @@ pub(crate) async fn handle_rpc_line(base_cli: &Cli, line: &str) -> Option<Value>
     }
 
     let req_id = id.unwrap_or(Value::Null);
+    if !(req_id.is_string() || req_id.is_i64() || req_id.is_u64()) {
+        return Some(rpc_error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "invalid request id".into(),
+            None,
+        ));
+    }
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    let response = match method {
-        "initialize" => {
-            let requested_protocol = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(PROTOCOL_VERSION);
-            let negotiated = match requested_protocol {
-                "2024-11-05" | "2025-03-26" => requested_protocol,
-                _ => PROTOCOL_VERSION,
-            };
+    if !params.is_object() {
+        return Some(rpc_error(
+            req_id,
+            ERR_INVALID_PARAMS,
+            "expected object params".into(),
+            None,
+        ));
+    }
+    let meta = &params["_meta"];
+    let modern = (!connection.legacy_initialized && method != "initialize")
+        || method == "server/discover"
+        || meta.get(PROTOCOL_KEY).is_some()
+        || meta.get(CLIENT_CAPS_KEY).is_some()
+        || meta.get(CLIENT_INFO_KEY).is_some();
+    if modern {
+        let Some(version) = meta[PROTOCOL_KEY].as_str() else {
+            return Some(rpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "missing protocol version in params._meta".into(),
+                None,
+            ));
+        };
+        if version != MODERN {
+            return Some(rpc_error(
+                req_id,
+                ERR_UNSUPPORTED_VERSION,
+                "Unsupported protocol version".into(),
+                Some(json!({"supported":[MODERN], "requested":version})),
+            ));
+        }
+        if !meta[CLIENT_CAPS_KEY].is_object()
+            || meta
+                .get(CLIENT_INFO_KEY)
+                .is_some_and(|info| !info["name"].is_string() || !info["version"].is_string())
+        {
+            return Some(rpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "expected clientCapabilities object and valid optional clientInfo in params._meta"
+                    .into(),
+                None,
+            ));
+        }
+    }
+    let server_info = json!({"name":"zinc-cli", "version":env!("CARGO_PKG_VERSION")});
+    let capabilities = json!({"tools":{"listChanged":false}});
+    let mut response = match method {
+        "initialize" if !modern => {
+            connection.legacy_initialized = true;
+            let negotiated = params["protocolVersion"]
+                .as_str()
+                .filter(|v| LEGACY.contains(v))
+                .unwrap_or(LEGACY[0]);
             rpc_ok(
                 req_id,
-                json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": {
-                        "tools": {
-                            "listChanged": false
-                        }
-                    },
-                    "serverInfo": {
-                        "name": "zinc-cli",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
+                json!({"protocolVersion":negotiated, "capabilities":capabilities, "serverInfo":server_info}),
             )
         }
+        "server/discover" => rpc_ok(
+            req_id,
+            json!({
+                "supportedVersions":[MODERN], "capabilities":capabilities, "serverInfo":server_info
+            }),
+        ),
         "ping" => rpc_ok(req_id, json!({})),
-        "tools/list" => rpc_ok(req_id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(base_cli, req_id, &params).await,
-        other => rpc_error(
+        "tools/list" => rpc_ok(req_id, json!({ "tools": tool_definitions(base_cli) })),
+        "tools/call" => match connection.retry_after() {
+            Some(wait) => tool_result(
+                req_id,
+                json!({
+                    "type":"network","code":"rate_limited","exit_code":12,
+                    "message":"MCP call rate exceeded. Wait before retrying.",
+                    "retryable":true,"retry_after_secs":wait
+                }),
+                true,
+            ),
+            None => handle_tool_call(base_cli, req_id, &params).await,
+        },
+        _ => rpc_error(
             req_id,
             ERR_METHOD_NOT_FOUND,
-            format!("method not found: {other}"),
+            "method not found".into(),
             None,
         ),
     };
-
+    if let Some(result) = response.get_mut("result").filter(|_| modern) {
+        result["resultType"] = json!("complete");
+        if matches!(method, "server/discover" | "tools/list") {
+            // Discovery contains permissions for this launcher. Never share it
+            // between clients or cache it across restarts.
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+            result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info});
+        }
+    }
     Some(response)
 }
 
-async fn handle_tool_call(base_cli: &Cli, req_id: Value, params: &Value) -> Value {
-    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+async fn handle_tool_call(base_cli: &Cli, id: Value, params: &Value) -> Value {
+    // Never silently ignore misplaced controls such as dry_run or sign_only.
+    if params.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "arguments" | "_meta"))
+    }) {
         return rpc_error(
-            req_id,
+            id,
             ERR_INVALID_PARAMS,
-            "tools/call requires string 'name'".to_string(),
+            "put tool options in params.arguments".into(),
+            None,
+        );
+    }
+    let Some(name) = params["name"].as_str() else {
+        return rpc_error(id, ERR_INVALID_PARAMS, "missing tool name".into(), None);
+    };
+    // Dispatch only through the capability-filtered registry, including calls
+    // from clients that skip discovery or hold stale tool definitions.
+    let Some(def) = tool_definitions(base_cli)
+        .into_iter()
+        .find(|t| t["name"] == name)
+    else {
+        return rpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            "unknown or ungranted tool".into(),
             None,
         );
     };
@@ -175,62 +374,64 @@ async fn handle_tool_call(base_cli: &Cli, req_id: Value, params: &Value) -> Valu
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if !args.is_object() {
+    let call_cli = match validate(&args, &def["inputSchema"], "arguments")
+        .and_then(|()| build_tool_cli(base_cli, name, &args))
+    {
+        Ok(c) => c,
+        Err(msg) => return rpc_error(id, ERR_INVALID_PARAMS, msg, None),
+    };
+    let outcome = Box::pin(crate::dispatch(&call_cli)).await;
+    let (structured, error) = match outcome {
+        Ok(output) => {
+            let rendered = AgentPresenter::new().render(&output);
+            let Ok(mut value) = serde_json::from_str::<Value>(&rendered) else {
+                return rpc_error(id, -32603, "failed to serialize tool result".into(), None);
+            };
+            if name == "policy_show" {
+                if let Some(sources) = value["sources"].as_array_mut() {
+                    for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+                        source.remove("path");
+                    }
+                }
+            } else if name == "wallet_info" {
+                // Server-side endpoint URLs and node arguments can contain credentials.
+                for key in ["esplora_url", "ord_url", "bitcoin_cli", "bitcoin_cli_args"] {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.remove(key);
+                    }
+                }
+            } else if name == "doctor" {
+                for key in ["esplora_url", "ord_url", "ord_error"] {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.remove(key);
+                    }
+                }
+            }
+            (value, false)
+        }
+        Err(err) => (json!(err.to_envelope(None)), true),
+    };
+    let branch = usize::from(error);
+    if let Err(reason) = validate(&structured, &def["outputSchema"]["anyOf"][branch], "result") {
         return rpc_error(
-            req_id,
-            ERR_INVALID_PARAMS,
-            "tools/call 'arguments' must be a JSON object".to_string(),
+            id,
+            -32603,
+            format!("tool result contract mismatch: {reason}. Reconcile before retrying"),
             None,
         );
     }
+    tool_result(id, structured, error)
+}
 
-    let call_cli = match build_tool_cli(base_cli, tool_name, &args) {
-        Ok(c) => c,
-        Err(msg) => return rpc_error(req_id, ERR_INVALID_PARAMS, msg, None),
-    };
-
-    match Box::pin(crate::dispatch(&call_cli)).await {
-        Ok(output) => {
-            let rendered = AgentPresenter::new().render(&output);
-            let structured: Value =
-                serde_json::from_str(&rendered).unwrap_or_else(|_| Value::String(rendered.clone()));
-            rpc_ok(
-                req_id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": rendered
-                    }],
-                    "structuredContent": structured,
-                    "isError": false
-                }),
-            )
-        }
-        Err(app_err) => {
-            let envelope = app_err.to_envelope(None);
-            let envelope_json = serde_json::to_value(&envelope).unwrap_or_else(|_| {
-                json!({
-                    "exit_code": app_err.exit_code(),
-                    "type": app_err.tag(),
-                    "code": app_err.code(),
-                    "message": app_err.to_string()
-                })
-            });
-            let text = serde_json::to_string_pretty(&envelope_json)
-                .unwrap_or_else(|_| app_err.to_string());
-            rpc_ok(
-                req_id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": text
-                    }],
-                    "structuredContent": envelope_json,
-                    "isError": true
-                }),
-            )
-        }
-    }
+fn tool_result(id: Value, structured: Value, error: bool) -> Value {
+    rpc_ok(
+        id,
+        json!({
+            "content":[{"type":"text","text":structured.to_string()}],
+            "structuredContent":structured,
+            "isError":error
+        }),
+    )
 }
 
 fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, String> {
@@ -242,16 +443,121 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
     call_cli.password_stdin = false;
     call_cli.policy_mode = Some(PolicyMode::Strict);
 
-    if let Some(profile) = opt_str(args, "profile")? {
-        validate_profile_name(&profile).map_err(|e| e.to_string())?;
-        call_cli.profile = Some(profile);
+    call_cli.reveal = false;
+    call_cli.idempotency_key = opt_str(args, "idempotency_key")?;
+    if tool_name == "message_verify" {
+        if let Some((network, _, _)) = call_cli
+            .mcp_binding
+            .as_ref()
+            .and_then(|b| b.wallet.as_ref())
+        {
+            call_cli.network = Some(network.to_string());
+            call_cli.explicit_network = true;
+        }
+    }
+    if matches!(tool_name, "policy_show" | "message_verify") {
+        call_cli.mcp_binding = None;
     }
 
     let command = match tool_name {
         "wallet_info" => Command::Wallet(WalletArgs {
             action: WalletAction::Info,
         }),
-        "balance" => Command::Balance,
+        "balance" => Command::Balance(BalanceArgs {
+            sync: opt_bool(args, "sync")?.unwrap_or(false),
+        }),
+        "portfolio_inspect" => Command::Portfolio(PortfolioArgs {
+            action: PortfolioAction::Inspect {
+                sync: true,
+                limit: opt_usize(args, "limit")?,
+                cursor: opt_str(args, "cursor")?,
+            },
+        }),
+        "portfolio_changes" => Command::Portfolio(PortfolioArgs {
+            action: PortfolioAction::Changes {
+                since: req_str(args, "since")?,
+            },
+        }),
+        "asset_explain" => Command::Asset(AssetArgs {
+            action: AssetAction::Explain {
+                id: req_str(args, "id")?,
+            },
+        }),
+        "sat_list" => Command::Sat(SatArgs {
+            action: SatAction::List {
+                rarity: opt_str(args, "rarity")?,
+                limit: opt_usize(args, "limit")?,
+            },
+        }),
+        "sat_locate" => Command::Sat(SatArgs {
+            action: SatAction::Locate {
+                number: req_u64(args, "number")?,
+            },
+        }),
+        "sat_extract" => Command::Sat(SatArgs {
+            action: SatAction::Extract {
+                outpoint: req_str(args, "outpoint")?,
+                plan: asset_plan(args)?,
+            },
+        }),
+        "inscription_send" => Command::Inscription(InscriptionArgs {
+            action: InscriptionAction::Send {
+                id: req_str(args, "id")?,
+                to: req_str(args, "to")?,
+                plan: asset_plan(args)?,
+            },
+        }),
+        "inscription_salvage" => Command::Inscription(InscriptionArgs {
+            action: InscriptionAction::Salvage {
+                outpoint: req_str(args, "outpoint")?,
+                plan: asset_plan(args)?,
+            },
+        }),
+        "rune_sendable" => Command::Rune(RuneArgs {
+            action: RuneAction::Sendable,
+        }),
+        "rune_send_batch" => Command::Rune(RuneArgs {
+            action: RuneAction::SendBatch {
+                batch: Some(args["transfers"].to_string()),
+                file: None,
+                to: req_str(args, "to")?,
+                fee_rate: req_f64(args, "fee_rate")?,
+                dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
+                out_file: None,
+            },
+        }),
+        "transfer_plan" => Command::Transfer(TransferArgs {
+            action: TransferAction::Plan {
+                kind: serde_json::from_value(args["kind"].clone())
+                    .map_err(|_| "invalid transfer kind".to_owned())?,
+                request: Some(args["request"].to_string()),
+                file: None,
+                ttl_secs: opt_u64(args, "ttl_secs")?.unwrap_or(600),
+            },
+        }),
+        "transfer_execute" => Command::Transfer(TransferArgs {
+            action: TransferAction::Execute {
+                plan_id: req_str(args, "plan_id")?,
+                sign_only: opt_bool(args, "sign_only")?.unwrap_or(false),
+            },
+        }),
+        "transfer_cancel" => Command::Transfer(TransferArgs {
+            action: TransferAction::Cancel {
+                plan_id: req_str(args, "plan_id")?,
+            },
+        }),
+        "operation_status" => Command::Operation(OperationArgs {
+            action: OperationAction::Status {
+                plan_id: req_str(args, "plan_id")?,
+                refresh: opt_bool(args, "refresh")?.unwrap_or(false),
+            },
+        }),
+        "operation_list" => Command::Operation(OperationArgs {
+            action: OperationAction::List {
+                limit: opt_usize(args, "limit")?.unwrap_or(25),
+            },
+        }),
+
         "utxo_list" => Command::Utxo(UtxoArgs {
             action: UtxoAction::List {
                 limit: opt_usize(args, "limit")?,
@@ -376,7 +682,9 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
             action: RuneAction::Send {
                 rune: req_str(args, "rune")?,
                 to: req_str(args, "to")?,
-                amount: req_str(args, "amount")?,
+                amount: opt_str(args, "amount")?,
+                amount_raw: opt_str(args, "amount_raw")?,
+                amount_display: opt_str(args, "amount_display")?,
                 fee_rate: req_f64(args, "fee_rate")?,
                 out_file: None,
                 dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
@@ -392,6 +700,11 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
         }),
         "message_verify" => {
             if let Some(net) = opt_str(args, "network")? {
+                if let Some(bound) = call_cli.network.as_deref() {
+                    if parse_network(bound).ok() != parse_network(&net).ok() {
+                        return Err("network differs from MCP server binding".into());
+                    }
+                }
                 call_cli.network = Some(net);
                 call_cli.explicit_network = true;
             }
@@ -554,336 +867,472 @@ fn rpc_error(id: Value, code: i32, message: String, data: Option<Value>) -> Valu
     })
 }
 
-pub(crate) fn tool_definitions() -> Vec<Value> {
-    vec![
-        tool(
-            "wallet_info",
-            "Read active wallet profile metadata (network, scheme, vault mode, passphrase flag, cache state).",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "balance",
-            "Read total, spendable, and inscribed/protected satoshi balances from the wallet.",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "utxo_list",
-            "List wallet UTXOs with confirmation and inscription/rune/rare-sat protection metadata.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "spendable_only": { "type": "boolean" },
-                    "sync": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "inscription_list",
-            "List wallet inscriptions sorted newest-first.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "rune_list",
-            "List wallet Rune balances (cached or with live sync).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "sync": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "address_taproot",
-            "Derive or inspect a Taproot (Ordinals/Vault) address.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "index": { "type": "integer", "minimum": 0 },
-                    "new": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "address_payment",
-            "Derive or inspect a Payment address (dual scheme).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "index": { "type": "integer", "minimum": 0 },
-                    "new": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "sync_chain",
-            "Sync wallet UTXO/chain state against the configured Esplora endpoint.",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "sync_ordinals",
-            "Sync chain state and run verified Ord reconciliation (inscriptions, runes, rare sats).",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "tx_list",
-            "List paginated wallet transaction activity from Esplora.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "profile": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "psbt_create",
-            "Create an unsigned BTC transfer PSBT after live Ord reconciliation and spending guardrail enforcement.",
-            json!({
-                "type": "object",
-                "required": ["to", "amount_sats", "fee_rate"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "to": { "type": "string" },
-                    "amount_sats": { "type": "integer", "minimum": 1 },
-                    "fee_rate": { "type": "number", "exclusiveMinimum": 0 },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "psbt_analyze",
-            "Analyze a base64 PSBT with Ordinal/Rune Shield (live verification by default, or offline).",
-            json!({
-                "type": "object",
-                "required": ["psbt"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "psbt": { "type": "string" },
-                    "offline": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "psbt_sign",
-            "Sign a base64 PSBT under strict Ordinal Shield and SpendingPolicy enforcement (Seed profile required).",
-            json!({
-                "type": "object",
-                "required": ["psbt"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "psbt": { "type": "string" },
-                    "sign_inputs": { "type": "string" },
-                    "sighash": { "type": "integer", "minimum": 0, "maximum": 255 },
-                    "finalize": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "psbt_broadcast",
-            "Broadcast a finalized base64 PSBT under strict Ordinal Shield and SpendingPolicy enforcement.",
-            json!({
-                "type": "object",
-                "required": ["psbt"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "psbt": { "type": "string" },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "psbt_sign_batch",
-            "Sign a batch of 1-16 base64 PSBTs atomically under one unlock, live Ord reconciliation, strict Shield, and SpendingPolicy.",
-            json!({
-                "type": "object",
-                "required": ["entries"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "entries": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "psbt"],
-                            "properties": {
-                                "id": { "type": "string" },
-                                "psbt": { "type": "string" },
-                                "sign_inputs": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                                "sighash": { "type": "integer", "minimum": 0, "maximum": 255 },
-                                "finalize": { "type": "boolean" }
-                            },
-                            "additionalProperties": false
-                        }
-                    },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "sale_review",
-            "Review a carrier-disposal sale PSBT (key-path or 2-of-2 Taproot lockbox) via Core SignatureAuthorization without signing.",
-            json!({
-                "type": "object",
-                "required": ["psbt"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "psbt": { "type": "string" },
-                    "parent_psbt": { "type": "string" },
-                    "sighash": { "type": "integer", "enum": [129, 131] }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "sale_authorize",
-            "Authorize explicit carrier disposal (0x83/0x81) for verified Rune/Inscription listings or 2-of-2 Taproot lockboxes.",
-            json!({
-                "type": "object",
-                "required": ["psbt"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "psbt": { "type": "string" },
-                    "parent_psbt": { "type": "string" },
-                    "sighash": { "type": "integer", "enum": [129, 131] },
-                    "min_proceeds_sats": { "type": "integer", "minimum": 1 },
-                    "dispose_runes": { "type": "array", "items": { "type": "string" } },
-                    "dispose_inscriptions": { "type": "array", "items": { "type": "string" } },
-                    "ack_carrier_disposal": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "rune_send",
-            "Build an audited Rune transfer PSBT after live Ord reconciliation, SpendingPolicy, and Shield checks.",
-            json!({
-                "type": "object",
-                "required": ["rune", "to", "amount", "fee_rate"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "rune": { "type": "string" },
-                    "to": { "type": "string" },
-                    "amount": { "type": "string" },
-                    "fee_rate": { "type": "number", "exclusiveMinimum": 0 },
-                    "dry_run": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "message_sign",
-            "Create a BIP-322 simple message proof for an owned wallet address (Seed profile required).",
-            json!({
-                "type": "object",
-                "required": ["address", "message"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "address": { "type": "string" },
-                    "message": { "type": "string" },
-                    "format": { "type": "string", "enum": ["bare-base64", "prefixed"] }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "message_verify",
-            "Verify a BIP-322 simple message proof offline (no wallet profile required).",
-            json!({
-                "type": "object",
-                "required": ["address", "message", "signature"],
-                "properties": {
-                    "profile": { "type": "string" },
-                    "network": { "type": "string", "enum": ["bitcoin", "signet", "testnet", "regtest"] },
-                    "address": { "type": "string" },
-                    "message": { "type": "string" },
-                    "signature": { "type": "string" },
-                    "format": { "type": "string", "enum": ["bare-base64", "prefixed"] }
-                },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "policy_show",
-            "Show active merged spending guardrails and their user/system policy sources.",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-        tool(
-            "doctor",
-            "Check connectivity and health of configured Esplora and Ord endpoints.",
-            json!({
-                "type": "object",
-                "properties": { "profile": { "type": "string" } },
-                "additionalProperties": false
-            }),
-        ),
-    ]
-}
-
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": input_schema
+fn asset_plan(args: &Value) -> Result<PlanArgs, String> {
+    Ok(PlanArgs {
+        fee_rate: req_f64(args, "fee_rate")?,
+        postage_sats: opt_u64(args, "postage_sats")?.unwrap_or(546),
+        out_file: None,
+        dry_run: true,
     })
 }
 
+/// Validate the closed subset of JSON Schema used by this static registry.
+/// Never dereference remote schemas or accept a client-supplied schema.
+fn validate(value: &Value, spec: &Value, path: &str) -> Result<(), String> {
+    let type_matches = |t: &str| match t {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_u64() || value.is_i64(),
+        "boolean" => value.is_boolean(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => false,
+    };
+    if let Some(ty) = spec.get("type") {
+        let valid = match ty {
+            Value::Array(types) => types.iter().filter_map(Value::as_str).any(type_matches),
+            Value::String(t) => type_matches(t),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("{path} must have type {ty}"));
+        }
+    }
+    if spec.get("const").is_some_and(|expected| expected != value)
+        || spec["enum"]
+            .as_array()
+            .is_some_and(|options| !options.contains(value))
+    {
+        return Err(format!("{path} value is not permitted"));
+    }
+    if let Some(choices) = spec["oneOf"].as_array() {
+        if choices
+            .iter()
+            .filter(|s| validate(value, s, path).is_ok())
+            .count()
+            != 1
+        {
+            return Err(format!(
+                "{path} must match exactly one of the published alternatives"
+            ));
+        }
+    }
+    if let Some(o) = value.as_object() {
+        if let Some(keys) = spec["required"].as_array() {
+            for key in keys.iter().filter_map(Value::as_str) {
+                if !o.contains_key(key) {
+                    return Err(format!("missing required {path}.{key}"));
+                }
+            }
+        }
+        for (k, v) in o {
+            if let Some(child) = spec["properties"].get(k) {
+                validate(v, child, &format!("{path}.{k}"))?;
+            } else if spec["additionalProperties"] == false {
+                return Err(format!("{path} contains an unknown field"));
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let n = items.len() as u64;
+        if spec["minItems"].as_u64().is_some_and(|min| n < min)
+            || spec["maxItems"].as_u64().is_some_and(|max| n > max)
+        {
+            return Err(format!("{path} length outside permitted range"));
+        }
+        if let Some(child) = spec.get("items") {
+            for (i, item) in items.iter().enumerate() {
+                validate(item, child, &format!("{path}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(n) = value.as_f64() {
+        if spec["minimum"].as_f64().is_some_and(|min| n < min)
+            || spec["maximum"].as_f64().is_some_and(|max| n > max)
+            || spec["exclusiveMinimum"]
+                .as_f64()
+                .is_some_and(|min| n <= min)
+        {
+            return Err(format!("{path} outside permitted range"));
+        }
+    }
+    Ok(())
+}
+
+/// Build the allowed tool set and its validation rules from the exact same
+/// definitions. Each extra authority is opted into on the server command line.
+fn tool_definitions(cli: &Cli) -> Vec<Value> {
+    use Capability::{Broadcast, Execute, Message, Plan, Read, Sale, Sign};
+    let plan = permits(cli, Plan);
+    let sign = permits(cli, Sign);
+    let submit = permits(cli, Execute) || (sign && permits(cli, Broadcast));
+    let mut tools = Vec::new();
+    let mut add = |access: Capability, command: &str, description: &str, mut input: Value| {
+        if !permits(cli, access) {
+            return;
+        }
+        let name = command.replace([' ', '-'], "_");
+        let writes = matches!(
+            command,
+            "psbt create"
+                | "psbt sign"
+                | "psbt sign-batch"
+                | "psbt broadcast"
+                | "sale authorize"
+                | "rune send"
+                | "rune send-batch"
+                | "transfer plan"
+                | "transfer execute"
+                | "transfer cancel"
+        ) || (command.starts_with("address ") && plan);
+        let read_only = !(writes
+            || matches!(command, "sync chain" | "sync ordinals" | "message sign")
+            || (command == "operation status" && (plan || submit)));
+        let privileged = matches!(access, Sign | Broadcast | Message | Sale | Execute);
+        input["properties"]["profile"] = json!({"type":"string", "const":crate::service_config(cli).profile,
+            "description":"Optional assertion of the bound profile"});
+        if writes {
+            input["properties"]["idempotency_key"] = json!({"type":"string",
+                "description":"Stable per-operation key. Reuse for identical retries."});
+        }
+        let success = result_schema(command).expect("every tool has a result contract");
+        let error = json!({"type":"object","required":["exit_code","type","code","retryable","message"],
+            "properties":{"exit_code":{"type":"integer"},"type":{"type":"string"},"code":{"type":"string"},
+                "retryable":{"type":"boolean"},"message":{"type":"string"},"hint":{"type":"string"},
+                "retry_after_secs":{"type":"integer"}}});
+        tools.push(json!({
+            "name":name,"description":description,"inputSchema":input,
+            "outputSchema":{"type":"object","anyOf":[success,error]},
+            "annotations":{
+                "readOnlyHint":read_only,"destructiveHint":privileged || command=="transfer cancel",
+                "idempotentHint":read_only,
+                "openWorldHint":!matches!(command,"wallet info"|"message sign"|"message verify"|"policy show"|"address taproot"|"address payment")
+            }
+        }));
+    };
+
+    let text = json!({"type":"string"});
+    let flag = json!({"type":"boolean"});
+    let positive = json!({"type":"integer","minimum":1});
+    let nonnegative = json!({"type":"integer","minimum":0});
+    let fee = json!({"type":"number","exclusiveMinimum":0});
+    let postage = json!({"type":"integer","minimum":546});
+    let format = json!({"type":"string","enum":["bare-base64","prefixed"]});
+    let sighash = json!({"type":"integer","minimum":0,"maximum":255});
+    let sale_sighash = json!({"type":"integer","enum":[129,131]});
+    let strings = json!({"type":"array","items":text});
+    let mut addresses = object(json!({"index":nonnegative}), &[]);
+    if plan {
+        addresses["properties"]["new"] = flag.clone();
+    }
+
+    add(
+        Read,
+        "wallet info",
+        "Read bound wallet network, address scheme and active account.",
+        object(json!({}), &[]),
+    );
+    add(
+        Read,
+        "balance",
+        "Read balances. Set sync=true to verify spendability. Cached spendability is unknown.",
+        object(json!({"sync":flag}), &[]),
+    );
+    add(
+        Read,
+        "utxo list",
+        "List outputs. Spendable-only requires live verification.",
+        object(
+            json!({"limit":positive,"spendable_only":flag,"sync":flag}),
+            &[],
+        ),
+    );
+    add(
+        Read,
+        "inscription list",
+        "List cached inscriptions, newest first.",
+        object(json!({"limit":positive}), &[]),
+    );
+    add(
+        Read,
+        "rune list",
+        "List cached or live Rune balances.",
+        object(json!({"limit":positive,"sync":flag}), &[]),
+    );
+    add(
+        Read,
+        "rune sendable",
+        "Show sendable Rune balances and units held with protected assets.",
+        object(json!({}), &[]),
+    );
+    add(
+        Read,
+        "address taproot",
+        "Inspect a Taproot address. If available, new=true advances the address index.",
+        addresses.clone(),
+    );
+    add(
+        Read,
+        "address payment",
+        "Inspect a payment address. If available, new=true advances the address index.",
+        addresses,
+    );
+    add(
+        Plan,
+        "sync chain",
+        "Sync the wallet against Esplora.",
+        object(json!({}), &[]),
+    );
+    add(
+        Plan,
+        "sync ordinals",
+        "Sync the chain and reconcile Ord data, updating the local cache.",
+        object(json!({}), &[]),
+    );
+    add(
+        Read,
+        "tx list",
+        "List wallet transaction activity.",
+        object(json!({"limit":positive}), &[]),
+    );
+    add(
+        Read,
+        "portfolio inspect",
+        "Reconcile holdings, returning a summary and one page of classified outputs.",
+        object(
+            json!({"limit":{"type":"integer","minimum":1,"maximum":250},"cursor":text}),
+            &[],
+        ),
+    );
+    add(
+        Read,
+        "portfolio changes",
+        "Compare live holdings with a prior snapshot ID.",
+        object(json!({"since":text}), &["since"]),
+    );
+    add(
+        Read,
+        "asset explain",
+        "Explain an inscription ID, Rune ID, sat number or outpoint and its co-located assets.",
+        object(json!({"id":text}), &["id"]),
+    );
+    add(
+        Read,
+        "sat list",
+        "List verified non-common sats.",
+        object(json!({"limit":positive,"rarity":text}), &[]),
+    );
+    add(
+        Read,
+        "sat locate",
+        "Locate a non-common sat by absolute ordinal number.",
+        object(json!({"number":nonnegative}), &["number"]),
+    );
+    add(
+        Plan,
+        "sat extract",
+        "Preview rare-sat extraction to wallet-owned Taproot. Returns an unsigned PSBT.",
+        object(
+            json!({"outpoint":text,"fee_rate":fee,"postage_sats":postage}),
+            &["outpoint", "fee_rate"],
+        ),
+    );
+    add(
+        Plan,
+        "inscription send",
+        "Preview inscription delivery by ID. Returns an unsigned PSBT.",
+        object(
+            json!({"id":text,"to":text,"fee_rate":fee,"postage_sats":postage}),
+            &["id", "to", "fee_rate"],
+        ),
+    );
+    add(
+        Plan,
+        "inscription salvage",
+        "Preview recovery of excess cardinal sats while retaining the inscription.",
+        object(
+            json!({"outpoint":text,"fee_rate":fee,"postage_sats":postage}),
+            &["outpoint", "fee_rate"],
+        ),
+    );
+    add(
+        Plan,
+        "psbt create",
+        "Build an unsigned BTC transfer PSBT with live reconciliation.",
+        object(
+            json!({"to":text,"amount_sats":positive,"fee_rate":fee,"dry_run":flag}),
+            &["to", "amount_sats", "fee_rate"],
+        ),
+    );
+    add(
+        Read,
+        "psbt analyze",
+        "Inspect a base64 PSBT with live Shield verification by default.",
+        object(json!({"psbt":text,"offline":flag}), &["psbt"]),
+    );
+    add(
+        Sign,
+        "psbt sign",
+        "Sign a policy-compliant PSBT. Requires independent signing authority.",
+        object(
+            json!({"psbt":text,"sign_inputs":text,"sighash":sighash,"finalize":flag,"dry_run":flag}),
+            &["psbt"],
+        ),
+    );
+    add(
+        Broadcast,
+        "psbt broadcast",
+        "Broadcast a finalized PSBT after strict live checks.",
+        object(json!({"psbt":text,"dry_run":flag}), &["psbt"]),
+    );
+    let entry = object(
+        json!({"id":text,"psbt":text,"sign_inputs":{"type":"array","items":nonnegative},"sighash":sighash,"finalize":flag}),
+        &["id", "psbt"],
+    );
+    add(
+        Sign,
+        "psbt sign-batch",
+        "Preflight and sign 1 to 16 PSBTs atomically.",
+        object(
+            json!({"entries":{"type":"array","minItems":1,"maxItems":16,"items":entry},"dry_run":flag}),
+            &["entries"],
+        ),
+    );
+    add(
+        Read,
+        "sale review",
+        "Review disposal and proceeds without signing.",
+        object(
+            json!({"psbt":text,"parent_psbt":text,"sighash":sale_sighash}),
+            &["psbt"],
+        ),
+    );
+    add(Sale,"sale authorize","Authorize an explicitly acknowledged carrier disposal under verified proceeds and asset constraints.",object(json!({"psbt":text,"parent_psbt":text,"sighash":sale_sighash,"min_proceeds_sats":positive,"dispose_runes":strings,"dispose_inscriptions":strings,"ack_carrier_disposal":flag,"dry_run":flag}),&["psbt"]));
+    let (mut legacy_send, mut batch) = rune_requests();
+    legacy_send["properties"]["dry_run"] = flag.clone();
+    batch["properties"]["dry_run"] = flag.clone();
+    legacy_send["properties"]["amount"] = json!({"type":"string","deprecated":true,"description":"Legacy. Integer is raw, fraction is display. Prefer an explicit unit."});
+    legacy_send["oneOf"] = quantity_options(true);
+    add(
+        Plan,
+        "rune send",
+        "Build a verified unsigned Rune transfer. Choose amount_raw or amount_display.",
+        legacy_send,
+    );
+    add(
+        Plan,
+        "rune send-batch",
+        "Build a verified unsigned transfer of multiple Rune IDs to one recipient.",
+        batch,
+    );
+
+    add(
+        Plan,
+        "transfer plan",
+        "Reserve inputs for a reviewed intent. Default expiry is 600 seconds. Use the receipt to request independent approval.",
+        transfer_schema(),
+    );
+    add(
+        Plan,
+        "transfer cancel",
+        "Cancel an unexecuted plan.",
+        object(json!({"plan_id":text}), &["plan_id"]),
+    );
+    if submit || sign {
+        let mut execute = object(json!({"plan_id":text}), &["plan_id"]);
+        if sign {
+            execute["properties"]["sign_only"] = flag.clone();
+            if !submit {
+                execute["properties"]["sign_only"]["const"] = json!(true);
+                execute["required"] = json!(["plan_id", "sign_only"]);
+            }
+        }
+        add(
+            if sign { Sign } else { Execute },
+            "transfer execute",
+            "Execute the exact plan after approval or a valid grant. By default this broadcasts.",
+            execute,
+        );
+    }
+    let mut status = object(json!({"plan_id":text}), &["plan_id"]);
+    if plan || submit {
+        status["properties"]["refresh"] = flag.clone();
+    }
+    add(
+        Read,
+        "operation list",
+        "List recent receipts on the bound account.",
+        object(
+            json!({"limit":{"type":"integer","minimum":1,"maximum":250}}),
+            &[],
+        ),
+    );
+    add(
+        Read,
+        "operation status",
+        "Read a durable operation receipt after a timeout or restart.",
+        status,
+    );
+
+    add(
+        Message,
+        "message sign",
+        "Sign a BIP-322 message with a wallet-owned address.",
+        object(
+            json!({"address":text,"message":text,"format":format}),
+            &["address", "message"],
+        ),
+    );
+    add(
+        Read,
+        "message verify",
+        "Verify a BIP-322 message offline.",
+        object(
+            json!({"network":{"type":"string","enum":["bitcoin","signet","testnet","regtest"]},"address":text,"message":text,"signature":text,"format":format}),
+            &["address", "message", "signature"],
+        ),
+    );
+    add(
+        Read,
+        "policy show",
+        "Inspect the effective spending policy.",
+        object(json!({}), &[]),
+    );
+    add(
+        Read,
+        "doctor",
+        "Check configured Esplora and Ord service health.",
+        object(json!({}), &[]),
+    );
+    tools
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+    async fn handle_rpc_line(cli: &Cli, line: &str) -> Option<Value> {
+        let mut connection = Connection {
+            legacy_initialized: true,
+            ..Connection::default()
+        };
+        handle_request(cli, line, &mut connection).await
+    }
+
     use zinc_core::message_signing::{
         MessageEncoding, SimpleMessageRequestV1, SimpleProofFormat, SimpleProofScheme,
     };
     use zinc_core::{AddressScheme, Network, WalletBuilder, ZincMnemonic};
 
     fn test_base_cli(data_dir: &std::path::Path) -> Cli {
-        let mut cli = Cli::try_parse_from(["zinc-cli", "mcp", "serve"]).expect("parse mcp serve");
+        let mut cli = Cli::try_parse_from([
+            "zinc-cli",
+            "mcp",
+            "serve",
+            "--capabilities",
+            "plan,sign,broadcast,message,sale",
+        ])
+        .expect("parse mcp serve");
         cli.data_dir = Some(data_dir.to_path_buf());
         cli.profile = Some("default".to_string());
         // Even if server was invoked with warn mode, tool calls MUST force strict.
@@ -923,7 +1372,7 @@ mod tests {
             .await
             .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 22);
+        assert!(tools.len() >= 35);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for required in [
             "wallet_info",

@@ -170,6 +170,24 @@ fn mock_rune_and_lockbox_backends(
     lockbox_rune_amount: u64,
     inscribed_vout: Option<u32>,
 ) -> (MockServer, MockServer) {
+    mock_asset_backends(
+        wallet_funding_tx,
+        lockbox_funding_tx,
+        (rune_name, rune_id, wallet_rune_amount, 0),
+        lockbox_rune_amount,
+        inscribed_vout,
+        false,
+    )
+}
+
+fn mock_asset_backends(
+    wallet_funding_tx: &Transaction,
+    lockbox_funding_tx: Option<&Transaction>,
+    (rune_name, rune_id, wallet_rune_amount, divisibility): (&str, &str, u64, u8),
+    lockbox_rune_amount: u64,
+    inscribed_vout: Option<u32>,
+    second_rune: bool,
+) -> (MockServer, MockServer) {
     let esplora = MockServer::start();
     let ord = MockServer::start();
 
@@ -441,7 +459,7 @@ fn mock_rune_and_lockbox_backends(
         "id": rune_id,
         "entry": {
             "spaced_rune": rune_name,
-            "divisibility": 0,
+            "divisibility": divisibility,
             "symbol": "R"
         },
         "mintable": false
@@ -454,6 +472,16 @@ fn mock_rune_and_lockbox_backends(
                 .header("content-type", "application/json")
                 .body(rune_info_body.clone());
         });
+    }
+    if second_rune {
+        for path_key in ["OTHER", "1:2"] {
+            ord.mock(|when,then| {
+                when.method(GET).path(format!("/rune/{path_key}"));
+                then.status(200).header("content-type","application/json").body(
+                    json!({"id":"1:2","entry":{"spaced_rune":"OTHER","divisibility":0,"symbol":"O"},"mintable":false}).to_string()
+                );
+            });
+        }
     }
     ord.mock(|when, then| {
         when.method(GET)
@@ -476,10 +504,11 @@ fn mock_rune_and_lockbox_backends(
             .to_string();
         let outpoint = format!("{w_txid}:{vout_idx}");
         let (runes_val, ins_vec) = if vout_idx == 1 {
-            (
-                json!({ rune_name: { "amount": wallet_rune_amount, "divisibility": 0, "symbol": "R" } }),
-                vec![],
-            )
+            let mut holdings = json!({ rune_name: { "amount": wallet_rune_amount, "divisibility": divisibility, "symbol": "R" } });
+            if second_rune {
+                holdings["OTHER"] = json!({"amount":2000,"divisibility":0,"symbol":"O"});
+            }
+            (holdings, vec![])
         } else if inscribed_vout == Some(vout_idx as u32) {
             let ins_id = format!("{w_txid}i0");
             let ins_val = json!({
@@ -1514,3 +1543,6 @@ fn psbt_sign_batch_signs_multiple_entries_atomically_and_rejects_unsafe_entry() 
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[path = "rune_workflows/mod.rs"]
+mod rune_workflows;

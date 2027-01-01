@@ -56,6 +56,14 @@ pub enum AppError {
     #[diagnostic(code(zinc::policy_error))]
     Policy(String),
 
+    #[error("Transfer refused: {message}")]
+    #[diagnostic(code(zinc::transfer_refused))]
+    Transfer {
+        code: &'static str,
+        message: &'static str,
+        hint: &'static str,
+    },
+
     #[error("Capability error: {0}")]
     #[diagnostic(
         code(zinc::capability_error),
@@ -108,7 +116,7 @@ impl AppError {
                 | BackendFailureCategoryV1::Unknown => "network",
             },
             Self::InsufficientFunds(_) => "insufficient_funds",
-            Self::Policy(_) => "policy",
+            Self::Policy(_) | Self::Transfer { .. } => "policy",
             Self::Capability(_) => "capability",
             Self::Internal(_) => "internal",
         }
@@ -134,7 +142,7 @@ impl AppError {
                 | BackendFailureCategoryV1::Unknown => 12,
             },
             Self::InsufficientFunds(_) => 13,
-            Self::Policy(_) => 14,
+            Self::Policy(_) | Self::Transfer { .. } => 14,
             Self::Capability(_) => 16,
             Self::Internal(_) => 1,
         }
@@ -200,6 +208,7 @@ impl AppError {
                 format!("{dep}_{cat}")
             }
             Self::InsufficientFunds(_) => "insufficient_funds".to_string(),
+            Self::Transfer { code, .. } => (*code).to_owned(),
             Self::Policy(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("spending policy") {
@@ -247,6 +256,7 @@ impl AppError {
             | Self::Auth(_)
             | Self::InsufficientFunds(_)
             | Self::Policy(_)
+            | Self::Transfer { .. }
             | Self::Capability(_)
             | Self::Internal(_) => false,
         }
@@ -261,6 +271,7 @@ impl AppError {
 
     pub fn hint(&self) -> Option<String> {
         match self {
+            Self::Transfer { hint, .. } => Some((*hint).to_owned()),
             Self::Config(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("legacy vault") || lower.contains("wallet migrate") {
@@ -286,7 +297,7 @@ impl AppError {
                     .to_string(),
             ),
             Self::InsufficientFunds(_) => Some(
-                "Check 'zinc-cli balance' (spendable excludes inscribed/protected UTXOs) and ensure confirmed funds cover amount plus fee."
+                "Check 'zinc-cli balance --sync' (spendable excludes inscribed/protected UTXOs) and ensure confirmed funds cover amount plus fee."
                     .to_string(),
             ),
             Self::Policy(msg) => {
@@ -297,7 +308,7 @@ impl AppError {
                     )
                 } else {
                     Some(
-                        "Inspect the transaction with 'zinc-cli psbt analyze' before retrying. Override strict mode with '--policy-mode warn' only if you have verified asset safety."
+                        "Keep strict mode enabled. Review the operation and verified asset destinations before retrying."
                             .to_string(),
                     )
                 }

@@ -271,7 +271,7 @@ fn test_agent_wallet_workflow() {
     );
     assert_ok(&taproot3);
 
-    let balance_0_before = run_zinc(&["balance"], &data_dir, TEST_PASSWORD);
+    let balance_0_before = run_zinc(&["balance", "--sync"], &data_dir, TEST_PASSWORD);
     assert_ok(&balance_0_before);
     let account0_spendable_before = spendable_balance_sats(&balance_0_before);
 
@@ -299,7 +299,7 @@ fn test_agent_wallet_workflow() {
     let new_taproot = run_zinc(&["address", "taproot"], &data_dir, TEST_PASSWORD);
     assert_ne!(taproot_addr, get_str(&new_taproot, "address"));
 
-    let balance_1_before = run_zinc(&["balance"], &data_dir, TEST_PASSWORD);
+    let balance_1_before = run_zinc(&["balance", "--sync"], &data_dir, TEST_PASSWORD);
     assert_ok(&balance_1_before);
     let account1_total_before = total_balance_sats(&balance_1_before);
 
@@ -372,7 +372,7 @@ fn test_agent_wallet_workflow() {
     let tx_list_1 = run_zinc(&["tx", "list", "--limit", "100"], &data_dir, TEST_PASSWORD);
     assert_ok(&tx_list_1);
     assert!(tx_list_contains(&tx_list_1, &transfer_txid));
-    let balance_1_after = run_zinc(&["balance"], &data_dir, TEST_PASSWORD);
+    let balance_1_after = run_zinc(&["balance", "--sync"], &data_dir, TEST_PASSWORD);
     assert_ok(&balance_1_after);
     assert!(total_balance_sats(&balance_1_after) >= account1_total_before + TRANSFER_SATS);
 

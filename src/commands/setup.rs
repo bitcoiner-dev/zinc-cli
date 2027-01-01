@@ -141,6 +141,8 @@ pub async fn run(cli: &Cli, args: &SetupArgs) -> Result<CommandOutput, AppError>
             ord_url: values.default_ord_url.clone(),
             command: crate::cli::Command::Doctor,
             password: None,
+            #[cfg(feature = "mcp")]
+            mcp_binding: None,
         };
 
         let words = values.words.unwrap_or(12);

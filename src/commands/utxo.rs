@@ -21,24 +21,35 @@ pub async fn run(cli: &Cli, args: &UtxoArgs) -> Result<CommandOutput, AppError> 
             }
 
             let mut session = load_wallet_session(cli)?;
-            if *sync {
+            if *sync || *spendable_only {
                 sync_and_reconcile_live(
                     &mut session,
                     cli.network_timeout_secs,
                     cli.network_retries,
                 )
                 .await?;
+                ensure_verified(&session.wallet)?;
             }
 
-            let synced = session.wallet.ordinals_verified();
+            let synced = *sync || *spendable_only;
             let cached = !synced;
+            let reserved = crate::transfer::reserved_inputs(cli)?;
             let mut utxos = filter_and_sort_utxos(session.wallet.list_utxos(), *spendable_only);
 
+            if *spendable_only {
+                utxos.retain(|u| !reserved.contains(&crate::commands::portfolio::outpoint(u)));
+            }
             if let Some(n) = limit {
                 utxos.truncate(*n);
             }
 
+            let reserved_outpoints = utxos
+                .iter()
+                .map(crate::commands::portfolio::outpoint)
+                .filter(|op| reserved.contains(op))
+                .collect();
             Ok(CommandOutput::UtxoList {
+                reserved_outpoints,
                 utxos,
                 cached,
                 synced,
@@ -47,8 +58,24 @@ pub async fn run(cli: &Cli, args: &UtxoArgs) -> Result<CommandOutput, AppError> 
     }
 }
 
+pub(crate) fn ensure_verified(wallet: &zinc_core::ZincWallet) -> Result<(), AppError> {
+    if !wallet.ordinals_verified() || !wallet.ordinals_metadata_complete() {
+        return Err(AppError::Policy(
+            "asset classification incomplete, retry live reconciliation".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_spendable_utxo(utxo: &UtxoItem) -> bool {
-    !utxo.is_inscribed && !utxo.has_inscription && !utxo.has_rare_sats && utxo.runes.is_empty()
+    utxo.confirmed
+        && !utxo.is_inscribed
+        && !utxo.has_inscription
+        && utxo.inscription_ids.is_empty()
+        && !utxo.has_rare_sats
+        && utxo.rare_sat_count == 0
+        && utxo.rare_sats.is_empty()
+        && utxo.runes.is_empty()
 }
 
 fn filter_and_sort_utxos(mut utxos: Vec<UtxoItem>, spendable_only: bool) -> Vec<UtxoItem> {
@@ -114,6 +141,9 @@ mod tests {
         });
 
         assert!(is_spendable_utxo(&clean));
+        assert!(!is_spendable_utxo(&sample_utxo(
+            "pending", 0, 10_000, false
+        )));
         assert!(!is_spendable_utxo(&inscribed));
         assert!(!is_spendable_utxo(&rare));
         assert!(!is_spendable_utxo(&runed));

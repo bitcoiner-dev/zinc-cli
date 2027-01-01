@@ -1,25 +1,54 @@
+use crate::assets_cli::BalanceArgs;
 use crate::cli::Cli;
+use crate::commands::utxo::{ensure_verified, is_spendable_utxo};
 use crate::error::AppError;
 use crate::load_wallet_session;
 use crate::output::{BtcBalance, CommandOutput};
+use crate::wallet_service::sync_and_reconcile_live;
 
-pub async fn run(cli: &Cli) -> Result<CommandOutput, AppError> {
-    let session = load_wallet_session(cli)?;
-    let balance = session.wallet.get_balance();
-
+pub async fn run(cli: &Cli, args: &BalanceArgs) -> Result<CommandOutput, AppError> {
+    let mut session = load_wallet_session(cli)?;
+    let (spendable, inscribed_sats) = if args.sync {
+        sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
+            .await?;
+        ensure_verified(&session.wallet)?;
+        let utxos = session.wallet.list_utxos();
+        let reserved = crate::transfer::reserved_inputs(cli)?;
+        let confirmed = utxos
+            .iter()
+            .filter(|u| {
+                is_spendable_utxo(u) && !reserved.contains(&crate::commands::portfolio::outpoint(u))
+            })
+            .map(|u| u.value_sats)
+            .sum();
+        let inscribed = utxos
+            .iter()
+            .filter(|u| u.has_inscription)
+            .map(|u| u.value_sats)
+            .sum();
+        (
+            Some(BtcBalance {
+                confirmed,
+                immature: 0,
+                trusted_pending: 0,
+                untrusted_pending: 0,
+            }),
+            Some(inscribed),
+        )
+    } else {
+        (None, None)
+    };
+    let total = session.wallet.get_raw_balance();
     Ok(CommandOutput::Balance {
         total: BtcBalance {
-            immature: balance.total.immature.to_sat(),
-            trusted_pending: balance.total.trusted_pending.to_sat(),
-            untrusted_pending: balance.total.untrusted_pending.to_sat(),
-            confirmed: balance.total.confirmed.to_sat(),
+            immature: total.immature.to_sat(),
+            trusted_pending: total.trusted_pending.to_sat(),
+            untrusted_pending: total.untrusted_pending.to_sat(),
+            confirmed: total.confirmed.to_sat(),
         },
-        spendable: BtcBalance {
-            immature: balance.spendable.immature.to_sat(),
-            trusted_pending: balance.spendable.trusted_pending.to_sat(),
-            untrusted_pending: balance.spendable.untrusted_pending.to_sat(),
-            confirmed: balance.spendable.confirmed.to_sat(),
-        },
-        inscribed_sats: balance.inscribed,
+        spendable,
+        inscribed_sats,
+        cached: !args.sync,
+        synced: args.sync,
     })
 }

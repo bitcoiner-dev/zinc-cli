@@ -1,6 +1,6 @@
 # zinc-cli Usage (Human + Agent)
 
-This guide is task-oriented for `zinc-cli` v0.6.0. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
+This guide is task-oriented for `zinc-cli` v0.7.0. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
 
 ## 1) Command Shape & Global Flags
 
@@ -149,9 +149,8 @@ zinc-cli --agent wallet migrate
 ## 3) Sync, Balances, UTXOs, Inscriptions, and Runes
 
 ```bash
-zinc-cli sync chain
-zinc-cli sync ordinals
-zinc-cli balance
+zinc-cli portfolio inspect --limit 1
+zinc-cli balance --sync
 zinc-cli utxo list --spendable-only --sync
 zinc-cli inscription list --limit 25
 zinc-cli rune list --sync
@@ -163,7 +162,7 @@ zinc-cli address payment
 Notes:
 - `sync ordinals` performs live Esplora + Ord reconciliation and persists an authenticated sealed Ord details cache encrypted with a dedicated per-profile `<profile>.ordkey` (`0600`).
 - `utxo list` and `rune list` read local cached state by default (`cached: true, synced: false`) and run live reconciliation when `--sync` is passed.
-- `utxo list --spendable-only` filters out UTXOs containing inscriptions, Runes, or rare sats.
+- `utxo list --spendable-only` automatically verifies confirmed and unreserved cardinal outputs. Offline `balance` reports null spendability.
 
 ## 4) Agent Mode & Runtime Schema Introspection
 
@@ -268,34 +267,16 @@ Guardrails enforced on `sale authorize`:
 - On Taproot script-path (2-of-2 lockbox) listings, `tap_internal_key` must belong to the active wallet (preserving unilateral key-path cancellation) and every leaf in the Taproot script tree must be disclosed (zero opaque sibling hashes).
 - Enforces `SpendingPolicy.allow_sale_authorization` and `SpendingPolicy.min_sale_proceeds_sats` (cannot be bypassed by `--policy-mode warn`).
 
-## 6) Audited Rune Transfers
+## 6) Reviewed transfers
+
+For routine transfers use the [agent transfer guide](./AGENT_TRANSFERS.md). It covers BTC, single and batched Rune sends, isolated inscriptions, extraction, salvage, reservations and recovery.
 
 ```bash
-zinc-cli --agent rune list --sync
-
-# Dry-run Rune transfer PSBT (accepts canonical block:tx ID or spaced/unspaced Rune name)
-zinc-cli --agent rune send \
-  --rune "840000:1" \
-  --to <address> \
-  --amount 1.5 \
-  --fee-rate 2.0 \
-  --dry-run
-
-# Build PSBT, then sign and broadcast via psbt sign / psbt broadcast
-zinc-cli --agent rune send \
-  --rune "840000:1" \
-  --to <address> \
-  --amount 1.5 \
-  --fee-rate 2.0 \
-  --out-file /tmp/rune.psbt
-
-zinc-cli --agent psbt sign --psbt-file /tmp/rune.psbt --finalize --out-file /tmp/rune.signed.psbt
-zinc-cli --agent psbt broadcast --psbt-file /tmp/rune.signed.psbt
+zinc-cli --agent --idempotency-key "$REQUEST_ID" transfer plan --kind rune --request '{"rune":"1:1","amount_raw":"1000","to":"<recipient>","fee_rate":2}'
+zinc-cli --agent operation status --plan-id "$PLAN"
 ```
 
-Notes:
-- Decimal `--amount` values (containing `.`) are scaled by exact Rune divisibility; integer strings without `.` are parsed as raw `u128` base units.
-- `rune send` requires a Seed profile, runs fail-closed live reconciliation, enforces `SpendingPolicy`, and checks Ordinal/Rune Shield before returning the PSBT.
+Use exactly one string quantity, `amount_raw` or `amount_display`. Verify the output allocation including change. Obtain operator approval on the signer or use an existing grant. `transfer execute --plan-id "$PLAN"` signs and submits. For uncertain outcomes use `operation status --plan-id "$PLAN" --refresh`. Never rebuild a payment on timeout or remove its intent by falling back to generic signing.
 
 ## 7) BIP-322 Simple Message Proofs
 
@@ -357,20 +338,9 @@ Enforcement rules:
 - `--policy-mode warn` **never** bypasses `SpendingPolicy` (violations fail with exit code `14`, `code: "spending_policy_blocked"`).
 - **Threat model:** `<data_dir>/policy.json` protects against accidental LLM mistakes, whereas an adversarial boundary requires root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
 
-## 9) Opt-In MCP Server (`--features mcp`)
+## 9) MCP stdio (`--features mcp`)
 
-Build with `--features mcp` to run `zinc-cli` as a newline-delimited stdio JSON-RPC 2.0 MCP server:
-
-```bash
-cargo install zinc-wallet-cli --features mcp
-zinc-cli --profile bot-a --vault-key-file /var/lib/zinc/bot-a.key mcp serve
-```
-
-Properties:
-- Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
-- Exposes 22 tools: `wallet_info`, `balance`, `utxo_list`, `inscription_list`, `rune_list`, `address_taproot`, `address_payment`, `sync_chain`, `sync_ordinals`, `tx_list`, `psbt_create`, `psbt_analyze`, `psbt_sign`, `psbt_sign_batch`, `psbt_broadcast`, `sale_review`, `sale_authorize`, `rune_send`, `message_sign`, `message_verify`, `policy_show`, `doctor`.
-- Forces `agent = true`, `yes = true`, `ascii = true`, and `PolicyMode::Strict` on every call, while enforcing `SpendingPolicy` and `ProfileLock`.
-- Writes only JSON-RPC 2.0 frames to `stdout` (diagnostics go to `stderr` only).
+Start `zinc-cli --profile delegated mcp serve` in an isolated signer process for read access. The operator can opt into `--capabilities plan,execute` for authorized transfers. Exclude the agent from signer files and unrestricted commands. Use `tools/list` for the exact available operations. See [discovery, version negotiation and permissions](./SCHEMAS.md#mcp-stdio).
 
 ## 10) Opt-In Linked Agents (`--features linked-agents`)
 

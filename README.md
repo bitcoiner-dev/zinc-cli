@@ -34,23 +34,17 @@ cargo install zinc-wallet-cli --features linked-agents
 
 Minimum Supported Rust Version (MSRV): **1.88**.
 
-## Agent Quick Start (60 seconds)
+## Agent quick start
+
+Install 0.7.0 with `cargo install zinc-wallet-cli --version 0.7.0 --locked --features mcp`. Start with an operator-configured watch-only profile.
 
 ```bash
-export ZINC_WALLET_PASSWORD='your-wallet-password'
-zinc-cli --agent wallet init --network signet --overwrite
 zinc-cli --agent wallet info
-zinc-cli --agent sync chain
-zinc-cli --agent sync ordinals
-zinc-cli --agent balance
+zinc-cli --agent portfolio inspect --limit 1
 zinc-cli --agent utxo list --spendable-only
 ```
 
-For fast headless agent loops without Argon2 KDF latency on every invocation, use a 32-byte hex v3 vault key (`ZINC_WALLET_KEY` or `--vault-key-file` with `0600` permissions):
-
-```bash
-zinc-cli --agent --vault-key-file /path/to/vault.key wallet init --network signet --overwrite
-```
+For [reviewed transfers](./AGENT_TRANSFERS.md), plan once and execute by ID after independent approval or within a bounded grant. Use `operation status --refresh --plan-id <id>` to recover after a lost response. Keep signer credentials and unrestricted CLI access out of the agent process. MCP starts with read access.
 
 Expected `--agent` success envelope:
 
@@ -77,8 +71,9 @@ Expected `--agent` success envelope:
 
 - **Wallet lifecycle (Vault v3):** `wallet init|import|info|reveal-mnemonic|migrate` (Seed, Watch xpub, and WatchAddress modes; optional BIP-39 passphrase via `--passphrase-env`/`--passphrase-stdin`; `password_kek`, `key_env`, and `key_file` unlock modes)
 - **Sync & sealed Ord cache:** `sync chain`, `sync ordinals` (live Esplora + Ord reconciliation with authenticated sealed Ord cache)
+- **Asset custody and transfers** — `portfolio inspect|changes`, `asset explain`, `sat list|locate|extract`, `inscription send|salvage`, `rune sendable|send-batch`, `transfer plan|approve|execute|cancel`, `operation list|status`, `grant set|show|revoke`
 - **Addresses, balances, UTXOs & assets:** `address taproot|payment`, `balance`, `utxo list`, `inscription list`, `rune list`, `tx list`
-- **Audited transfers & Shield:** `psbt create|analyze|sign|sign-batch|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, atomic multi-PSBT batch signing under one unlock, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
+- **PSBT tools and Shield:** `psbt create|analyze|sign|sign-batch|broadcast` and `rune send` with `--dry-run`, `psbt_sha256`, atomic multi-PSBT batch signing under one unlock, Ordinal/Rune Shield analysis (`--policy-mode strict` default in `--agent` mode), and declarative `SpendingPolicy` guardrails
 - **Verified partial-sighash sale authorization:** `sale review` and `sale authorize` for verified `0x83` / `0x81` Rune & inscription listings (Taproot key-path and confirmed 2-of-2 Taproot lockbox script-path), with exact disposed-asset manifest verification, minimum proceeds floors, wallet-owned lockbox key-path recovery checks, and full Taproot script-tree disclosure while keeping ordinary `psbt sign` strictly `ALL/DEFAULT`
 - **BIP-322 simple message proofs:** `message sign` (Seed profile) and offline `message verify` (no wallet profile required)
 - **Guardrails & introspection:** `policy show`, `schema [command]` (dynamic CLI + JSON Schema introspection)
@@ -97,6 +92,7 @@ Expected `--agent` success envelope:
 
 ## Docs
 
+- [Transfer and recovery guide](./AGENT_TRANSFERS.md)
 - Agent Skill: [SKILL.md](./SKILL.md)
 - Usage guide: [USAGE.md](./USAGE.md)
 - Agent playbooks: [AGENT_PLAYBOOKS.md](./AGENT_PLAYBOOKS.md)

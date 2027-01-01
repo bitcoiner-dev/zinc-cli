@@ -5,14 +5,17 @@ Thanks for helping improve `zinc-cli`.
 ## Development Setup
 
 1. Install stable Rust.
-2. From the workspace root (`wallet/zinc-core`), run:
+2. From the standalone `zinc-cli` repository, use the published, pinned `zinc-core` crate.
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p zinc-core
-cargo clippy -p zinc-core --all-targets --all-features -- -D warnings
-cargo doc -p zinc-core --no-deps
+cargo test --locked
+cargo test --locked --features mcp
+cargo test --locked --features linked-agents
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
+
+The workflow suites use temporary profiles and local mock providers. For independent regtest checks see [demo](./demo/README.md).
 
 ## Pull Requests
 
@@ -21,7 +24,7 @@ cargo doc -p zinc-core --no-deps
 - Update docs/examples if public APIs or user workflows change.
 - Document user-visible changes in `CHANGELOG.md`.
 
-## Release Checklist (`zinc-cli` -> `zinc-core`)
+## Release Checklist
 
 1. Publish `zinc-core` to crates.io first.
 2. Update `Cargo.toml` to an exact `zinc-core` pin:

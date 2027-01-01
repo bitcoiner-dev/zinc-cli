@@ -1,3 +1,4 @@
+mod assets_cli;
 mod cli;
 mod commands;
 mod config;
@@ -11,6 +12,9 @@ mod output;
 mod paths;
 mod policy;
 mod presenter;
+mod replay;
+mod request;
+mod transfer;
 mod utils;
 mod vault_v3;
 mod wallet_service;
@@ -18,7 +22,7 @@ mod wallet_service;
 use crate::cli::{Cli, Command, PolicyMode};
 use crate::config::load_persisted_config;
 use crate::error::AppError;
-use crate::utils::{env_bool, env_non_empty, sha256_hex};
+use crate::utils::{env_bool, env_non_empty};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use is_terminal::IsTerminal;
@@ -85,6 +89,24 @@ const COMMAND_LIST: &[&str] = &[
     "address payment",
     "balance",
     "utxo list",
+    "portfolio inspect",
+    "portfolio changes",
+    "asset explain",
+    "sat list",
+    "sat locate",
+    "sat extract",
+    "inscription send",
+    "inscription salvage",
+    "rune sendable",
+    "rune send-batch",
+    "transfer plan",
+    "transfer approve",
+    "transfer cancel",
+    "transfer execute",
+    "operation status",
+    "grant set",
+    "grant show",
+    "grant revoke",
     "rune list",
     "rune send",
     "message sign",
@@ -285,86 +307,11 @@ async fn main() {
         }),
     );
 
-    let replay = match try_replay_idempotent_result(&cli, &command_name) {
-        Ok(value) => value,
-        Err(err) => {
-            exit_with_error(
-                err,
-                Some(&cli),
-                &args,
-                cli.agent,
-                cli.log_json,
-                &correlation_id,
-                cli.started_at_unix_ms,
-            );
-        }
-    };
-
-    if let Some(replay) = replay {
-        let replay_value = attach_idempotency_metadata(
-            replay.value,
-            cli.idempotency_key.as_deref().unwrap_or(""),
-            true,
-            replay.recorded_at_unix_ms,
-        );
-        emit_structured_log_line(
-            cli.log_json,
-            &correlation_id,
-            &command_name,
-            "command_finish",
-            json!({
-                "ok": true,
-                "duration_ms": now_unix_ms().saturating_sub(cli.started_at_unix_ms),
-                "idempotency_replayed": true
-            }),
-        );
-        if cli.agent {
-            let envelope = wrap_envelope(Ok(replay_value), &cli);
-            println!("{}", serde_json::to_string(&envelope).unwrap());
-        } else if !replay_value.is_null() && !is_non_json_rendered_command(&cli.command) {
-            let output = crate::output::CommandOutput::Generic(replay_value);
-            use crate::output::Presenter;
-            let presenter = crate::output::HumanPresenter::new(true);
-            println!("{}", presenter.render(&output));
-        }
-        return;
-    }
-
     match Box::pin(run(cli)).await {
         Ok((val, cli_final)) => {
             use crate::output::Presenter;
             let agent_str = crate::output::AgentPresenter::new().render(&val);
-            let mut val_json: Value = serde_json::from_str(&agent_str).unwrap_or(Value::Null);
-            if is_mutating_command(&cli_final.command)
-                && cli_final
-                    .idempotency_key
-                    .as_ref()
-                    .is_some_and(|k| !k.trim().is_empty())
-            {
-                if let Some(key) = cli_final.idempotency_key.as_deref() {
-                    let recorded_at =
-                        match record_idempotent_result(&cli_final, &command_name, &val_json) {
-                            Ok(ts) => ts,
-                            Err(err) => {
-                                let cid = cli_final
-                                    .correlation_id
-                                    .as_deref()
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                exit_with_error(
-                                    err,
-                                    Some(&cli_final),
-                                    &args,
-                                    cli_final.agent,
-                                    cli_final.log_json,
-                                    &cid,
-                                    cli_final.started_at_unix_ms,
-                                );
-                            }
-                        };
-                    val_json = attach_idempotency_metadata(val_json, key, false, recorded_at);
-                }
-            }
+            let val_json: Value = serde_json::from_str(&agent_str).unwrap_or(Value::Null);
             emit_structured_log_line(
                 cli_final.log_json,
                 cli_final.correlation_id.as_deref().unwrap_or("unknown"),
@@ -780,11 +727,6 @@ struct IdempotencyEntry {
     recorded_at_unix_ms: u128,
 }
 
-struct IdempotencyReplay {
-    value: Value,
-    recorded_at_unix_ms: u128,
-}
-
 fn parse_policy_mode_value(value: &str, context: &str) -> Result<PolicyMode, AppError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "warn" => Ok(PolicyMode::Warn),
@@ -797,7 +739,8 @@ fn parse_policy_mode_value(value: &str, context: &str) -> Result<PolicyMode, App
 
 fn is_mutating_command(command: &Command) -> bool {
     match command {
-        Command::Setup(_) | Command::Scenario(_) => true,
+        Command::Grant(args) => !matches!(args.action, transfer::GrantAction::Show),
+        Command::Transfer(_) | Command::Setup(_) | Command::Scenario(_) => true,
         Command::Config(args) => matches!(
             &args.action,
             crate::cli::ConfigAction::Set { .. } | crate::cli::ConfigAction::Unset { .. }
@@ -827,6 +770,7 @@ fn is_mutating_command(command: &Command) -> bool {
         Command::Rune(args) => matches!(
             &args.action,
             crate::cli::RuneAction::Send { dry_run: false, .. }
+                | crate::cli::RuneAction::SendBatch { dry_run: false, .. }
         ),
         Command::Account(args) => {
             matches!(&args.action, crate::cli::AccountAction::Use { .. })
@@ -839,24 +783,13 @@ fn is_mutating_command(command: &Command) -> bool {
     }
 }
 
-/// Stable, cross-version SHA-256 request fingerprint (replaces non-portable DefaultHasher).
-fn command_fingerprint(cli: &Cli) -> String {
-    let payload = format!(
-        "v1|cmd={:?}|profile={:?}|data_dir={:?}",
-        cli.command,
-        cli.profile,
-        cli.data_dir.as_ref().map(|p| p.display().to_string()),
-    );
-    sha256_hex(payload.as_bytes())
-}
-
 /// Never persist raw secrets (mnemonics, word lists, or raw signed PSBTs) to the
 /// on-disk idempotency cache.
 fn redact_idempotency_secrets(command_name: &str, value: &Value) -> Value {
     let mut cloned = value.clone();
     let redact_signed = matches!(
         command_name,
-        "psbt sign" | "psbt sign-batch" | "sale authorize"
+        "psbt sign" | "psbt sign-batch" | "sale authorize" | "transfer execute"
     );
     redact_value_recursive(&mut cloned, redact_signed);
     cloned
@@ -931,84 +864,6 @@ fn save_idempotency_store(path: &Path, store: &IdempotencyStore) -> Result<(), A
     write_bytes_atomic(path, &bytes, "idempotency store")
 }
 
-fn try_replay_idempotent_result(
-    cli: &Cli,
-    command_name: &str,
-) -> Result<Option<IdempotencyReplay>, AppError> {
-    let Some(key) = cli
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    if !is_mutating_command(&cli.command) {
-        return Ok(None);
-    }
-
-    let path = idempotency_store_path(cli)?;
-    let store = load_idempotency_store(&path)?;
-    let Some(entry) = store.entries.get(key) else {
-        return Ok(None);
-    };
-    let fingerprint = command_fingerprint(cli);
-    if entry.fingerprint != fingerprint || entry.command != command_name {
-        return Err(AppError::Invalid(format!(
-            "idempotency key '{}' was already used for a different command payload",
-            key
-        )));
-    }
-
-    Ok(Some(IdempotencyReplay {
-        value: entry.value.clone(),
-        recorded_at_unix_ms: entry.recorded_at_unix_ms,
-    }))
-}
-
-fn record_idempotent_result(
-    cli: &Cli,
-    command_name: &str,
-    value: &Value,
-) -> Result<u128, AppError> {
-    let key = match cli
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(k) => k.to_string(),
-        None => return Ok(now_unix_ms()),
-    };
-    let path = idempotency_store_path(cli)?;
-    let mut store = load_idempotency_store(&path)?;
-    let fingerprint = command_fingerprint(cli);
-
-    if let Some(existing) = store.entries.get(&key) {
-        if existing.fingerprint != fingerprint || existing.command != command_name {
-            return Err(AppError::Invalid(format!(
-                "idempotency key '{}' was already used for a different command payload",
-                key
-            )));
-        }
-        return Ok(existing.recorded_at_unix_ms);
-    }
-
-    let recorded_at_unix_ms = now_unix_ms();
-    let redacted = redact_idempotency_secrets(command_name, value);
-    store.entries.insert(
-        key,
-        IdempotencyEntry {
-            command: command_name.to_string(),
-            fingerprint,
-            value: redacted,
-            recorded_at_unix_ms,
-        },
-    );
-    save_idempotency_store(&path, &store)?;
-    Ok(recorded_at_unix_ms)
-}
-
 fn attach_idempotency_metadata(
     mut value: Value,
     key: &str,
@@ -1046,20 +901,43 @@ pub(crate) async fn run(
 }
 
 pub(crate) async fn dispatch(cli: &Cli) -> Result<crate::output::CommandOutput, AppError> {
-    let _lock = if needs_lock(&cli.command) {
+    #[cfg(feature = "mcp")]
+    let bound = cli.mcp_binding.is_some();
+    #[cfg(not(feature = "mcp"))]
+    let bound = false;
+    let _lock = if bound
+        || needs_lock(&cli.command)
+        || (is_mutating_command(&cli.command) && cli.idempotency_key.is_some())
+    {
         let path = profile_path(cli)?;
         Some(ProfileLock::acquire(&path)?)
     } else {
         None
     };
 
+    #[cfg(feature = "mcp")]
+    crate::mcp::check_binding(cli)?;
+    if is_mutating_command(&cli.command) && cli.idempotency_key.is_some() {
+        return Box::pin(replay::run(cli)).await;
+    }
+    Box::pin(dispatch_locked(cli)).await
+}
+
+async fn dispatch_locked(cli: &Cli) -> Result<crate::output::CommandOutput, AppError> {
+    transfer::guard_direct_signing(cli)?;
     match &cli.command {
         Command::Setup(args) => crate::commands::setup::run(cli, args).await,
         Command::Config(args) => crate::commands::config::run(cli, args).await,
         Command::Wallet(args) => crate::commands::wallet::run(cli, args).await,
         Command::Sync(args) => crate::commands::sync::run(cli, args).await,
         Command::Address(args) => crate::commands::address::run(cli, args).await,
-        Command::Balance => crate::commands::balance::run(cli).await,
+        Command::Balance(args) => crate::commands::balance::run(cli, args).await,
+        Command::Portfolio(args) => Box::pin(commands::portfolio::run(cli, args)).await,
+        Command::Sat(args) => Box::pin(commands::sat::run(cli, args)).await,
+        Command::Asset(args) => Box::pin(commands::asset::run(cli, args)).await,
+        Command::Transfer(args) => Box::pin(transfer::run(cli, args)).await,
+        Command::Grant(args) => transfer::grant(cli, args),
+        Command::Operation(args) => Box::pin(transfer::status(cli, args)).await,
         Command::Utxo(args) => crate::commands::utxo::run(cli, args).await,
         Command::Rune(args) => Box::pin(crate::commands::rune::run(cli, args)).await,
         Command::Message(args) => crate::commands::message::run(cli, args).await,
@@ -1079,7 +957,7 @@ pub(crate) async fn dispatch(cli: &Cli) -> Result<crate::output::CommandOutput, 
         Command::Snapshot(args) => crate::commands::snapshot::run(cli, args).await,
         Command::Lock(args) => crate::commands::lock::run(cli, args).await,
         Command::Scenario(args) => crate::commands::scenario::run(cli, args).await,
-        Command::Inscription(args) => crate::commands::inscription::run(cli, args).await,
+        Command::Inscription(args) => Box::pin(crate::commands::inscription::run(cli, args)).await,
         Command::Version => crate::commands::version::run(cli).await,
         Command::Doctor => crate::commands::doctor::run(cli).await,
     }
@@ -1130,7 +1008,17 @@ pub(crate) fn needs_lock(command: &Command) -> bool {
             &args.action,
             crate::cli::SaleAction::Authorize { dry_run: false, .. }
         ),
-        Command::Rune(args) => matches!(&args.action, crate::cli::RuneAction::Send { .. }),
+        Command::Rune(args) => matches!(
+            &args.action,
+            crate::cli::RuneAction::Send { dry_run: false, .. }
+                | crate::cli::RuneAction::SendBatch { dry_run: false, .. }
+        ),
+        Command::Message(args) => matches!(args.action, crate::cli::MessageAction::Sign { .. }),
+        Command::Transfer(_) | Command::Grant(_) => true,
+        Command::Operation(args) => matches!(
+            args.action,
+            transfer::OperationAction::Status { refresh: true, .. }
+        ),
         Command::Account(args) => matches!(&args.action, crate::cli::AccountAction::Use { .. }),
         Command::Snapshot(args) => matches!(
             &args.action,
@@ -1139,9 +1027,11 @@ pub(crate) fn needs_lock(command: &Command) -> bool {
         Command::Scenario(_) => true,
         Command::Setup(_)
         | Command::Config(_)
-        | Command::Balance
+        | Command::Balance(_)
+        | Command::Portfolio(_)
+        | Command::Asset(_)
+        | Command::Sat(_)
         | Command::Utxo(_)
-        | Command::Message(_)
         | Command::Policy(_)
         | Command::Schema(_)
         | Command::Tx(_)
@@ -1293,7 +1183,7 @@ mod tests {
         assert!(!needs_lock(&parse(&["balance"])));
         assert!(!needs_lock(&parse(&["utxo", "list"])));
         assert!(!needs_lock(&parse(&["rune", "list"])));
-        assert!(!needs_lock(&parse(&[
+        assert!(needs_lock(&parse(&[
             "message",
             "sign",
             "--address",
@@ -1471,9 +1361,9 @@ mod tests {
     #[test]
     fn command_fingerprint_uses_sha256_hex() {
         let cli = Cli::try_parse_from(["zinc-cli", "balance"]).expect("parse");
-        let fp = command_fingerprint(&cli);
+        let fp = replay::fingerprint(&cli, "wallet");
         assert_eq!(fp.len(), 64);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(fp, command_fingerprint(&cli));
+        assert_eq!(fp, replay::fingerprint(&cli, "wallet"));
     }
 }

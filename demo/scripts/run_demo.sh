@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEMO_DIR="$ROOT_DIR/demo"
@@ -101,6 +102,10 @@ if [[ -z "$RUN_ID" ]]; then
   RUN_ID="demo-$(date +%Y%m%d-%H%M%S)-$$"
 fi
 
+if [[ ! "$RUN_ID" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo "Invalid run identifier" >&2
+  exit 1
+fi
 if [[ -z "$OUT_JSON" ]]; then
   OUT_JSON="$ARTIFACT_DIR/demo_${RUN_ID}.json"
 fi
@@ -124,22 +129,26 @@ fi
 
 export ZINC_CLI_DATA_DIR="$DATA_DIR"
 export ZINC_CLI_PROFILE="${ZINC_CLI_PROFILE:-demo}"
-export ZINC_CLI_IDEMPOTENCY_KEY="${ZINC_CLI_IDEMPOTENCY_KEY:-}"
+unset ZINC_CLI_IDEMPOTENCY_KEY
 export ZINC_CLI_NETWORK_TIMEOUT_SECS="${ZINC_CLI_NETWORK_TIMEOUT_SECS:-20}"
 export ZINC_CLI_NETWORK_RETRIES="${ZINC_CLI_NETWORK_RETRIES:-1}"
-export ZINC_CLI_POLICY_MODE="${ZINC_CLI_POLICY_MODE:-warn}"
+export ZINC_CLI_POLICY_MODE=strict
 
-rm -rf "$DATA_DIR"
-mkdir -p "$DATA_DIR"
+if [[ "$ZINC_CLI_NETWORK" != regtest ]]; then
+  echo "The demo only supports regtest." >&2
+  exit 1
+fi
+mkdir -p -- "$(dirname "$DATA_DIR")"
+if ! mkdir -- "$DATA_DIR"; then
+  echo "The demo requires a fresh, nonexistent data directory." >&2
+  exit 1
+fi
 
 CORRELATION_ID="demo-${RUN_ID}"
 START_MS="$(now_ms)"
 
 log "Starting demo run: $RUN_ID"
 log "Network=$ZINC_CLI_NETWORK Scheme=$ZINC_CLI_SCHEME"
-log "Esplora=$ZINC_CLI_ESPLORA_URL"
-log "Ord=$ZINC_CLI_ORD_URL"
-log "Data dir=$DATA_DIR"
 
 TMP_STEPS="$(mktemp)"
 trap 'rm -f "$TMP_STEPS"' EXIT
@@ -226,23 +235,17 @@ run_step() {
     --argjson exit_code "$status" \
     --arg ok "$ok" \
     --arg error_type "$err_type" \
-    --arg error_message "$err_msg" \
-    --arg stderr "$stderr" \
-    --argjson stdout "$parsed" \
-    --arg command "$*" \
+    --arg error_code "$(jq -r '.error.code // ""' <<<"$parsed")" \
     '{
       name: $name,
       status: $status,
       duration_ms: $duration_ms,
       exit_code: $exit_code,
       ok: ($ok == "true"),
-      command: $command,
       error: {
         type: $error_type,
-        message: $error_message
-      },
-      stderr: $stderr,
-      stdout: $stdout
+        code: $error_code
+      }
     }' >>"$TMP_STEPS"
 
   [[ "$step_status" == "ok" ]]
@@ -256,7 +259,7 @@ run_step_or_fail() {
   return 0
 }
 
-if ! run_step_or_fail "[1] Import wallet (dual/regtest)" wallet import --mnemonic "$MNEMONIC" --network regtest --scheme dual --overwrite; then true; fi
+if ! run_step_or_fail "[1] Import wallet (dual/regtest)" wallet import --mnemonic "$MNEMONIC" --network regtest --scheme dual; then true; fi
 if [[ "$RUN_FAILED" -eq 0 ]]; then
   run_step_or_fail "[2] Wallet info" wallet info || true
 fi
@@ -276,7 +279,7 @@ if [[ "$RUN_FAILED" -eq 0 ]]; then
   run_step_or_fail "[7] Account 0 payment" address payment || true
 fi
 if [[ "$RUN_FAILED" -eq 0 ]]; then
-  run_step_or_fail "[8] Account 0 balance" balance || true
+  run_step_or_fail "[8] Account 0 balance" balance --sync || true
   ACCOUNT0_TOTAL_BEFORE="$(json_total_sats "$LAST_STDOUT")"
   ACCOUNT0_SPENDABLE_BEFORE="$(json_spendable_sats "$LAST_STDOUT")"
 fi
@@ -284,7 +287,7 @@ if [[ "$RUN_FAILED" -eq 0 ]]; then
   run_step_or_fail "[9] Switch to account 1" account use --index 1 || true
 fi
 if [[ "$RUN_FAILED" -eq 0 ]]; then
-  run_step_or_fail "[10] Account 1 balance (before)" balance || true
+  run_step_or_fail "[10] Account 1 balance (before)" balance --sync || true
   ACCOUNT1_TOTAL_BEFORE="$(json_total_sats "$LAST_STDOUT")"
 fi
 if [[ "$RUN_FAILED" -eq 0 ]]; then
@@ -306,41 +309,34 @@ if [[ "$RUN_FAILED" -eq 0 ]]; then
     log "[SKIP] Transfer flow: $TRANSFER_NOTE"
   else
     TRANSFER_STATUS="attempted"
-    if run_step "[13] Create transfer PSBT" psbt create --to "$ACCOUNT1_PAYMENT" --amount-sats "$TRANSFER_SATS" --fee-rate 1; then
-      unsigned_psbt="$(jq -r '.psbt // ""' <<<"$LAST_STDOUT")"
-      if [[ -n "$unsigned_psbt" && "$unsigned_psbt" != "null" ]]; then
-        run_step "[14] Analyze PSBT" psbt analyze --psbt "$unsigned_psbt" || true
-        if [[ "$RUN_FAILED" -eq 0 ]]; then
-          run_step "[15] Sign PSBT" psbt sign --psbt "$unsigned_psbt" --finalize || true
-        fi
-        if [[ "$RUN_FAILED" -eq 0 ]]; then
-          signed_psbt="$(jq -r '.psbt // ""' <<<"$LAST_STDOUT")"
-          if [[ -n "$signed_psbt" && "$signed_psbt" != "null" ]]; then
-            run_step "[16] Broadcast transfer" psbt broadcast --psbt "$signed_psbt" || true
-            if [[ "$RUN_FAILED" -eq 0 ]]; then
-              TRANSFER_TXID="$(jq -r '.txid // ""' <<<"$LAST_STDOUT")"
-              run_step "[17] Sync chain (account 0)" sync chain || true
-              if [[ "$RUN_FAILED" -eq 0 ]]; then
-                run_step "[18] Account 0 balance (after)" balance || true
-                ACCOUNT0_TOTAL_AFTER="$(json_total_sats "$LAST_STDOUT")"
-              fi
-              if [[ "$RUN_FAILED" -eq 0 ]]; then
-                run_step "[19] Switch to account 1" account use --index 1 || true
-              fi
-              if [[ "$RUN_FAILED" -eq 0 ]]; then
-                run_step "[20] Sync chain (account 1)" sync chain || true
-              fi
-              if [[ "$RUN_FAILED" -eq 0 ]]; then
-                run_step "[21] Account 1 balance (after)" balance || true
-                ACCOUNT1_TOTAL_AFTER="$(json_total_sats "$LAST_STDOUT")"
-              fi
-            fi
-          else
+    # A dedicated regtest grant binds the demo to account 1, the exact
+    # transfer limit and a fee ceiling. Don't pass a signature through shell arguments.
+    request="$(jq -cn --arg to "$ACCOUNT1_PAYMENT" --argjson sats "$TRANSFER_SATS" \
+      '{to:$to,amount_sats:$sats,fee_rate:1}')"
+    if run_step "[13] Set regtest grant" grant set --recipient "$ACCOUNT1_PAYMENT" --allow-btc \
+        --max-sats-24h "$TRANSFER_SATS" --max-fees-24h "$FEE_BUFFER_SATS" --expires-in-secs 600; then
+      if run_step "[14] Plan transfer" --idempotency-key demo-plan transfer plan --kind btc --request "$request"; then
+        plan="$(jq -r '.plan_id' <<<"$LAST_STDOUT")"
+        if run_step "[15] Execute transfer" --idempotency-key demo-execute transfer execute --plan-id "$plan"; then
+          TRANSFER_TXID="$(jq -r '.txid // ""' <<<"$LAST_STDOUT")"
+          TRANSFER_STATUS="$(jq -r '.state' <<<"$LAST_STDOUT")"
+          if [[ "$TRANSFER_STATUS" != accepted || -z "$TRANSFER_TXID" ]]; then
+            TRANSFER_NOTE="Submission requires reconciliation"
             RUN_FAILED=1
           fi
+          run_step "[16] Read receipt" operation status --plan-id "$plan" || true
         fi
-      else
-        RUN_FAILED=1
+      fi
+      run_step "[17] Revoke grant" grant revoke || true
+    fi
+    if [[ "$RUN_FAILED" -ne 0 ]]; then
+      KEEP_DATA_DIR=1
+      log "Transfer incomplete. Inspect operation list before another run."
+    elif run_step "[18] Account 0 balance (after)" balance --sync; then
+      ACCOUNT0_TOTAL_AFTER="$(json_total_sats "$LAST_STDOUT")"
+      if run_step "[19] Switch to account 1" account use --index 1 &&
+          run_step "[20] Account 1 balance (after)" balance --sync; then
+        ACCOUNT1_TOTAL_AFTER="$(json_total_sats "$LAST_STDOUT")"
       fi
     fi
   fi
@@ -362,11 +358,8 @@ jq -n \
   --arg status "$RUN_STATUS" \
   --arg correlation_id "$CORRELATION_ID" \
   --arg created_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
-  --arg data_dir "$DATA_DIR" \
   --arg network "$ZINC_CLI_NETWORK" \
   --arg scheme "$ZINC_CLI_SCHEME" \
-  --arg esplora_url "$ZINC_CLI_ESPLORA_URL" \
-  --arg ord_url "$ZINC_CLI_ORD_URL" \
   --argjson transfer_sats "$TRANSFER_SATS" \
   --argjson fee_buffer_sats "$FEE_BUFFER_SATS" \
   --arg transfer_status "$TRANSFER_STATUS" \
@@ -386,10 +379,7 @@ jq -n \
     correlation_id: $correlation_id,
     environment: {
       network: $network,
-      scheme: $scheme,
-      esplora_url: $esplora_url,
-      ord_url: $ord_url,
-      data_dir: $data_dir
+      scheme: $scheme
     },
     transfer: {
       amount_sats: $transfer_sats,
@@ -421,14 +411,11 @@ jq -n \
   echo "- Status: **$RUN_STATUS**"
   echo "- Total Duration: \`${TOTAL_DURATION_MS} ms\`"
   echo "- Correlation ID: \`$CORRELATION_ID\`"
-  echo "- Data Dir: \`$DATA_DIR\`"
   echo
   echo "## Environment"
   echo
   echo "- Network: \`$ZINC_CLI_NETWORK\`"
   echo "- Scheme: \`$ZINC_CLI_SCHEME\`"
-  echo "- Esplora URL: \`$ZINC_CLI_ESPLORA_URL\`"
-  echo "- Ord URL: \`$ZINC_CLI_ORD_URL\`"
   echo
   echo "## Transfer"
   echo
@@ -447,7 +434,7 @@ echo "Wrote JSON report: $OUT_JSON"
 echo "Wrote Markdown report: $OUT_MD"
 
 if [[ "$KEEP_DATA_DIR" -eq 0 ]]; then
-  rm -rf "$DATA_DIR"
+  rm -rf -- "$DATA_DIR"
   log "Cleaned up data dir: $DATA_DIR"
 else
   log "Kept data dir: $DATA_DIR"

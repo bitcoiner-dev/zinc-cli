@@ -72,6 +72,12 @@ pub struct SchemaCommandInfo {
     pub about: Option<String>,
     pub mutating: bool,
     pub requires_lock: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<Value>,
     pub args: Vec<SchemaArgInfo>,
 }
 
@@ -90,22 +96,19 @@ pub async fn run(_cli: &Cli, args: &SchemaArgs) -> Result<CommandOutput, AppErro
     let filter_raw = args.command.join(" ");
     let filter = filter_raw.trim();
     let filter_opt = (!filter.is_empty()).then_some(filter);
-    let doc = build_schema_document(filter_opt)?;
+    let doc = build_schema_document(filter_opt, args.compact)?;
     Ok(CommandOutput::Schema(doc))
 }
 
-pub(crate) fn build_schema_document(filter: Option<&str>) -> Result<Value, AppError> {
+pub(crate) fn build_schema_document(
+    filter: Option<&str>,
+    compact: bool,
+) -> Result<Value, AppError> {
     let root = Cli::command();
-    let global_flags: Vec<SchemaArgInfo> = root
-        .get_arguments()
-        .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
-        .map(describe_arg)
-        .collect();
-
     let mut all_commands = Vec::new();
     collect_leaf_commands(&root, &[], &mut all_commands);
 
-    let commands = if let Some(target) = filter {
+    let mut commands = if let Some(target) = filter {
         let normalized = target
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -127,6 +130,26 @@ pub(crate) fn build_schema_document(filter: Option<&str>) -> Result<Value, AppEr
     } else {
         all_commands
     };
+
+    if compact {
+        return Ok(json!({
+            "schema_version":crate::SCHEMA_VERSION,
+            "cli_version":env!("CARGO_PKG_VERSION"),
+            "filter":filter,
+            "commands":commands,
+        }));
+    }
+    for command in &mut commands {
+        command.result_schema = result_schema(&command.name);
+        if command.name == "transfer plan" {
+            command.request_schema = Some(transfer_schema());
+        }
+    }
+    let global_flags: Vec<SchemaArgInfo> = root
+        .get_arguments()
+        .filter(|a| !a.is_hide_set() && a.get_id() != "help" && a.get_id() != "version")
+        .map(describe_arg)
+        .collect();
 
     let mut schemas = BTreeMap::new();
     schemas.insert("SuccessEnvelope", json!(schema_for!(SuccessEnvelope)));
@@ -170,6 +193,15 @@ fn collect_leaf_commands(cmd: &clap::Command, prefix: &[String], out: &mut Vec<S
                 .collect();
             let (mutating, requires_lock) = classify_command_mutability(&name);
             out.push(SchemaCommandInfo {
+                effects: match name.as_str() {
+                    "address taproot" | "address payment" => Some("--new advances the address index under a profile lock"),
+                    "sat extract" | "inscription send" | "inscription salvage" => Some("--out-file writes an unsigned PSBT unless --dry-run is set"),
+                    "operation status" => Some("--refresh reconciles transaction status"),
+                    _ if cmd.get_arguments().any(|arg| arg.get_id() == "dry_run") => Some("--dry-run previews without signing, broadcasting or writing the output file"),
+                    _ => None,
+                },
+                result_schema:None,
+                request_schema:None,
                 name,
                 about: cmd.get_about().map(ToString::to_string),
                 mutating,
@@ -244,55 +276,193 @@ fn infer_arg_env(id: &str) -> Option<&'static str> {
 }
 
 fn infer_arg_type(arg: &Arg, has_possible_values: bool) -> String {
-    match arg.get_action() {
-        ArgAction::SetTrue | ArgAction::SetFalse => return "bool".to_string(),
-        ArgAction::Count => return "integer".to_string(),
-        _ => {}
-    }
-    if has_possible_values {
-        return "enum".to_string();
-    }
-    let id = arg.get_id().as_str();
-    if id.contains("file") || id.contains("dir") || id.contains("path") {
-        return "path".to_string();
-    }
-    if id == "fee_rate" {
-        return "number".to_string();
-    }
-    if matches!(
-        id,
-        "words"
-            | "index"
-            | "count"
-            | "limit"
-            | "amount_sats"
-            | "sighash"
-            | "timeout_secs"
-            | "poll_secs"
-            | "confirmed_at_least"
-            | "blocks"
-            | "mine_blocks"
-            | "network_timeout_secs"
-            | "network_retries"
-    ) {
-        return "integer".to_string();
-    }
+    use std::any::TypeId;
+    let ty = arg.get_value_parser().type_id();
+    let scalar = if matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse) {
+        "bool"
+    } else if has_possible_values {
+        "enum"
+    } else if ty == TypeId::of::<std::path::PathBuf>() {
+        "path"
+    } else if ty == TypeId::of::<f64>() || ty == TypeId::of::<f32>() {
+        "number"
+    } else if [
+        TypeId::of::<u8>(),
+        TypeId::of::<u16>(),
+        TypeId::of::<u32>(),
+        TypeId::of::<u64>(),
+        TypeId::of::<usize>(),
+        TypeId::of::<u128>(),
+        TypeId::of::<i32>(),
+        TypeId::of::<i64>(),
+    ]
+    .into_iter()
+    .any(|id| ty == id)
+    {
+        "integer"
+    } else {
+        "string"
+    };
     if matches!(arg.get_action(), ArgAction::Append) {
-        return "string[]".to_string();
+        format!("{scalar}[]")
+    } else {
+        scalar.to_owned()
     }
-    "string".to_string()
 }
 
-/// Maps leaf command names to `(mutating, requires_lock)` consistently with `is_mutating_command`
-/// and `needs_lock` in `main.rs`.
+pub(crate) fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+pub(crate) fn quantity_options(legacy: bool) -> Value {
+    let mut options = json!([{"required":["amount_raw"]},{"required":["amount_display"]}]);
+    if legacy {
+        options
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"required":["amount"]}));
+    }
+    options
+}
+
+/// The transfer request contracts are shared by CLI discovery and MCP validation.
+pub(crate) fn rune_requests() -> (Value, Value) {
+    let text = json!({"type":"string"});
+    let fee = json!({"type":"number","exclusiveMinimum":0});
+    let raw =
+        json!({"type":"string","description":"Exact integer base units. Never a JSON number."});
+    let display = json!({"type":"string","description":"Display units scaled by verified Rune divisibility."});
+    let mut item = object(
+        json!({"rune":text,"amount_raw":raw,"amount_display":display}),
+        &["rune"],
+    );
+    item["oneOf"] = quantity_options(false);
+    let transfers = json!({"type":"array","minItems":2,"maxItems":32,"items":item});
+    let mut send = object(
+        json!({"rune":text,"to":text,"fee_rate":fee,"amount_raw":raw,"amount_display":display}),
+        &["rune", "to", "fee_rate"],
+    );
+    send["oneOf"] = quantity_options(false);
+    let batch = object(
+        json!({"to":text,"transfers":transfers,"fee_rate":fee}),
+        &["to", "transfers", "fee_rate"],
+    );
+    (send, batch)
+}
+
+pub(crate) fn transfer_schema() -> Value {
+    let text = json!({"type":"string"});
+    let positive = json!({"type":"integer","minimum":1});
+    let fee = json!({"type":"number","exclusiveMinimum":0});
+    let postage = json!({"type":"integer","minimum":546});
+    let mut plan_input = object(
+        json!({"kind":{"type":"string","enum":["btc","rune","rune-batch","inscription","salvage","extract"]},"request":{"type":"object"},"ttl_secs":{"type":"integer","minimum":1,"maximum":86400}}),
+        &["kind", "request"],
+    );
+    let (send, batch_request) = rune_requests();
+    let kinds = [
+        (
+            "btc",
+            object(
+                json!({"to":text,"amount_sats":positive,"fee_rate":fee}),
+                &["to", "amount_sats", "fee_rate"],
+            ),
+        ),
+        ("rune", send),
+        ("rune-batch", batch_request),
+        (
+            "inscription",
+            object(
+                json!({"to":text,"id":text,"fee_rate":fee,"postage_sats":postage}),
+                &["to", "id", "fee_rate"],
+            ),
+        ),
+        (
+            "extract",
+            object(
+                json!({"outpoint":text,"fee_rate":fee,"postage_sats":postage}),
+                &["outpoint", "fee_rate"],
+            ),
+        ),
+        (
+            "salvage",
+            object(
+                json!({"outpoint":text,"fee_rate":fee,"postage_sats":postage}),
+                &["outpoint", "fee_rate"],
+            ),
+        ),
+    ];
+    plan_input["oneOf"] = Value::Array(
+        kinds
+            .into_iter()
+            .map(|(kind, request)| json!({"properties":{"kind":{"const":kind},"request":request}}))
+            .collect(),
+    );
+    plan_input
+}
+
+/// Guaranteed payload fields shared by CLI schema discovery and MCP results.
+/// The JSON envelope, optional fields and future additive extensions are allowed.
+pub(crate) fn result_schema(command: &str) -> Option<Value> {
+    let fields = match command {
+        "wallet info" => "network:string scheme:string account_index:integer version:integer",
+        "balance" => "total:object spendable:object? inscribed_sats:integer? cached:boolean synced:boolean",
+        "address taproot" | "address payment" => "address:string type:string",
+        "utxo list" => "utxos:array reserved_outpoints:array cached:boolean synced:boolean",
+        "inscription list" => "inscriptions:array",
+        "rune list" | "rune sendable" => "runes:array cached:boolean synced:boolean",
+        "sync chain" => "events:array",
+        "sync ordinals" => "inscriptions:integer ord_indexed_height:integer sealed_cache_hit:boolean",
+        "tx list" => "transactions:array",
+        "psbt create" => "psbt:string psbt_sha256:string dry_run:boolean",
+        "psbt analyze" => "analysis:object safe_to_send:boolean inscription_risk:string policy_reasons:array",
+        "psbt sign" => "psbt:string psbt_sha256:string dry_run:boolean analysis:object safe_to_send:boolean policy_reasons:array",
+        "psbt sign-batch" => "entries:array request_sha256:string dry_run:boolean",
+        "psbt broadcast" => "txid:string psbt_sha256:string dry_run:boolean safe_to_send:boolean policy_reasons:array",
+        "sale review" | "sale authorize" => "review_id:string authorized_inputs:array minimum_proceeds_sats:integer unsigned_txid:string asset_set_verified:boolean dry_run:boolean",
+        "rune send" => "rune_id:string amount_raw:string amount_display:string? divisibility:integer? fee_sats:integer postage_sats:integer psbt:string psbt_sha256:string intent:object safe_to_send:boolean dry_run:boolean",
+        "rune send-batch" => "transfers:array fee_sats:integer postage_sats:integer psbt:string psbt_sha256:string intent:object safe_to_send:boolean dry_run:boolean",
+        "message sign" => "signature:string scheme:string address:string network:string",
+        "message verify" => "valid:boolean scheme:string address:string network:string",
+        "policy show" => "effective:object sources:array",
+        "doctor" => "healthy:boolean esplora_reachable:boolean ord_reachable:boolean",
+        "portfolio inspect" => "snapshot_id:string summary:object runes:array utxos:array next_cursor:string? verification:object",
+        "portfolio changes" => "snapshot_id:string since:string added:array removed:array changed:array verification:object",
+        "asset explain" => "id:string carriers:array verification:object",
+        "sat list" => "sats:array verification:object",
+        "sat locate" => "sat:object verification:object",
+        "sat extract" | "inscription send" | "inscription salvage" => "psbt:string psbt_sha256:string intent:object analysis:object fee_sats:integer safe_to_send:boolean dry_run:boolean",
+        "grant show" | "grant set" | "grant revoke" => "grant:object? active:boolean account_index:integer network:string used_and_reserved_24h:object",
+        "operation list" => "operations:array",
+        "transfer plan" | "transfer approve" | "transfer execute" | "transfer cancel" | "operation status" => "plan_id:string review_hash:string state:string kind:string account_index:integer network:string profile:string expires_at_unix:integer fee_sats:integer inputs:array outputs:array intent:object txid:string? policy_hash:string created_at_unix:integer next_action:string assets_match_index:boolean? psbt_sha256:string conflict_txid:string?",
+        _ => return None,
+    };
+    let mut properties = serde_json::Map::new();
+    for field in fields.split_ascii_whitespace() {
+        let (key, ty) = field.split_once(':').expect("static result field");
+        let schema = match ty.strip_suffix('?') {
+            Some(inner) => json!({"type":[inner, "null"]}),
+            None => json!({"type":ty}),
+        };
+        properties.insert(key.to_owned(), schema);
+    }
+    Some(
+        json!({"type":"object", "required":properties.keys().collect::<Vec<_>>(), "properties":properties}),
+    )
+}
+
+/// The boolean flags describe the usual invocation. For commands with flags
+/// that change effects, expose the condition separately for agent planning.
 fn classify_command_mutability(name: &str) -> (bool, bool) {
     match name {
-        "setup" | "config set" | "config unset" => (true, false),
-        "wallet init" | "wallet import" | "wallet migrate" | "sync chain" | "sync ordinals"
-        | "psbt create" | "psbt sign" | "psbt sign-batch" | "psbt broadcast" | "sale authorize"
-        | "rune send" | "account use" | "snapshot save" | "snapshot restore" | "scenario mine"
-        | "scenario fund" | "scenario reset" => (true, true),
-        // `address taproot`/`payment` are read-only unless `--new` is passed.
+        "setup" | "config set" | "config unset" | "lock clear" => (true, false),
+        "message sign" | "wallet init" | "wallet import" | "wallet migrate" | "sync chain"
+        | "sync ordinals" | "psbt create" | "psbt sign" | "psbt sign-batch" | "psbt broadcast"
+        | "sale authorize" | "rune send" | "rune send-batch" | "account use" | "snapshot save"
+        | "snapshot restore" | "scenario mine" | "scenario fund" | "scenario reset"
+        | "transfer plan" | "transfer execute" | "transfer cancel" | "transfer approve"
+        | "grant set" | "grant revoke" => (true, true),
+        "grant show" => (false, true),
         _ => (false, false),
     }
 }
@@ -389,6 +559,16 @@ fn error_codes_table() -> Vec<ErrorCodeInfo> {
                 .to_string(),
         },
         ErrorCodeInfo {
+            variant:"Transfer".into(),error_type:"policy".into(),exit_code:14,
+            default_code:"input_reserved".into(),retryable_by_default:false,
+            description:"An existing transfer holds an input. Inspect operation list.".into()
+        },
+        ErrorCodeInfo {
+            variant:"Transfer".into(),error_type:"policy".into(),exit_code:14,
+            default_code:"approval_required".into(),retryable_by_default:false,
+            description:"Independent operator approval is required before execution.".into()
+        },
+        ErrorCodeInfo {
             variant: "Internal".to_string(),
             error_type: AppError::Internal(String::new()).tag().to_string(),
             exit_code: AppError::Internal(String::new()).exit_code(),
@@ -405,7 +585,7 @@ mod tests {
 
     #[test]
     fn schema_document_lists_commands_errors_and_json_schemas() {
-        let doc = build_schema_document(None).expect("full schema");
+        let doc = build_schema_document(None, false).expect("full schema");
         assert_eq!(doc["schema_version"], "1.0");
         assert_eq!(doc["cli_version"], env!("CARGO_PKG_VERSION"));
 
@@ -445,17 +625,19 @@ mod tests {
 
     #[test]
     fn schema_filter_matches_single_command_and_rejects_unknown() {
-        let filtered = build_schema_document(Some("psbt create")).expect("psbt create schema");
+        let filtered =
+            build_schema_document(Some("psbt create"), false).expect("psbt create schema");
         let cmds = filtered["commands"].as_array().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0]["name"], "psbt create");
         assert_eq!(cmds[0]["mutating"], true);
 
-        let group = build_schema_document(Some("rune")).expect("rune group schema");
+        let group = build_schema_document(Some("rune"), false).expect("rune group schema");
         let rune_cmds = group["commands"].as_array().unwrap();
-        assert_eq!(rune_cmds.len(), 2);
+        assert!(rune_cmds.iter().any(|cmd| cmd["name"] == "rune send-batch"));
 
-        let err = build_schema_document(Some("nonexistent cmd")).expect_err("unknown rejected");
+        let err =
+            build_schema_document(Some("nonexistent cmd"), false).expect_err("unknown rejected");
         assert!(matches!(err, crate::error::AppError::NotFound(_)));
     }
 }

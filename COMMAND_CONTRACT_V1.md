@@ -1,6 +1,6 @@
 # zinc-cli Command Contract v1
 
-Status: Implemented (`schema_version = "1.0"`, CLI v0.6.0)
+Status: Implemented (`schema_version = "1.0"`, CLI v0.7.0)
 Scope: Native CLI command contract for both human users and AI agents.
 
 This document defines the active `v1` command contract. For runtime machine-generated schemas from the compiled binary, run `zinc-cli --agent schema` (or `zinc-cli --agent schema "<command>"`).
@@ -91,7 +91,7 @@ Envelope notes:
 
 ### Idempotency for Mutating Commands
 
-1. Passing `--idempotency-key <key>` on a mutating command caches successful results keyed by a SHA-256 request fingerprint.
+1. On supported writes, `--idempotency-key <key>` claims a request under the profile lock before dispatch. Transfer fingerprints bind resolved request contents and wallet scope. An interrupted claim requires reconciliation.
 2. Repeating the exact same mutating command and key replays the cached success result with `idempotency: { key, replayed: true, recorded_at_unix_ms }`.
 3. Reusing the same key with a different payload returns `error.type = "invalid"` (exit code `2`).
 4. Sensitive fields (`phrase`, `words`, `wallet_phrase`, `mnemonic`, and raw signed `psbt`) are redacted before persistence.
@@ -107,7 +107,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 | `auth` | `11` | `auth_failed` | `false` | Missing or incorrect wallet password, passphrase, or vault DEK |
 | `network` | `12` | `network_error`, `network_timeout`, `<dep>_<category_or_upstream>` (e.g. `ord_index_lag`, `ord_rate_limited`, `esplora_timeout`) | `true` (broadcast: only `rate_limited`/`offline`/`unavailable`) | Remote Esplora/Ord/Electrum transport or backend failure |
 | `insufficient_funds` | `13` | `insufficient_funds` | `false` | Confirmed spendable BTC or Rune balance insufficient |
-| `policy` | `14` | `policy_blocked`, `spending_policy_blocked`, `sale_asset_mismatch`, `sale_proceeds_below_minimum`, `sale_lockbox_unsafe`, `sale_ack_required` | `false` | Blocked by Ordinal/Rune Shield strict mode, `SpendingPolicy` guardrails, or `sale authorize` safety gates |
+| `policy` | `14` | `policy_blocked`, `spending_policy_blocked`, `input_reserved`, `approval_required`, `sale_asset_mismatch`, `sale_proceeds_below_minimum`, `sale_lockbox_unsafe`, `sale_ack_required` | `false` | Blocked by Ordinal/Rune Shield strict mode, `SpendingPolicy` guardrails, or `sale authorize` safety gates |
 | `not_found` | `15` | `not_found` | `false` | Requested profile, snapshot, Rune, owned address, or command schema not found |
 | `capability` | `16` | `capability_missing` | `false` | Command requires a `Seed` profile; active profile is `Watch`-only |
 | `internal` | `1` | `internal_error` | `false` | Unexpected internal error |
@@ -155,7 +155,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 - `sync ordinals`: `inscriptions` (`usize`), `ord_indexed_height` (`u32`), `sealed_cache_hit` (`bool`)
 - `address taproot [--index N] [--new]`: `type` (`"taproot"`), `address`
 - `address payment [--index N] [--new]`: `type` (`"payment"`), `address`
-- `balance`: `total`, `spendable`, `inscribed_sats`
+- `balance [--sync]` returns `total`, `cached`, `synced` and nullable `spendable`, `inscribed_sats`. Only live, verified reads report eligibility. `utxo list --spendable-only` always reconciles.
 - `utxo list [--limit N] [--spendable-only] [--sync]`: `utxos` (`UtxoItem[]`), `cached` (`bool`), `synced` (`bool`)
 - `inscription list [--limit N]`: `inscriptions` (`Inscription[]`, newest-first)
 - `tx list [--limit N]`: `transactions` (`TxItem[]`, fetched via `ActivityPager`)
@@ -188,7 +188,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 ### 7.5 `rune`
 - `rune list [--limit N] [--sync]`
   - Success: `runes` (`RuneBalanceDisplay[]`), `cached` (`bool`), `synced` (`bool`)
-- `rune send --rune <rune_id_or_name> --to <addr> --amount <decimal_or_raw_u128> --fee-rate <f64> [--out-file <path>] [--dry-run]`
+- `rune send --rune <rune_id_or_name> --to <addr> (--amount-raw <string> | --amount-display <string> | --amount <legacy>) --fee-rate <f64> [--out-file <path>] [--dry-run]`
   - Seed profile required; enforces `SpendingPolicy` (`touches_protected_assets = true`), fail-closed live reconciliation, and Ordinal/Rune Shield check.
   - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`, `rune_id`, `amount`, `fee_sats`, `vsize`, `postage_sats`, `intent`
 
@@ -221,7 +221,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 - `version`: version string / metadata
 
 ### 7.9 Opt-In Features (Disabled in Default Builds)
-- **`--features mcp`:** `mcp serve` — newline-delimited stdio JSON-RPC 2.0 server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 22 wallet tools with `agent = true`, `PolicyMode::Strict`, `SpendingPolicy`, and `ProfileLock` enforced.
+- **`--features mcp`** enables scoped [MCP stdio](./SCHEMAS.md#mcp-stdio). Approval and grants require a trusted local operator.
 - **`--features linked-agents`:** hidden `pair` (`start|finish|list|show|pause|resume|revoke`) and `intent` (`pair|send|wait-receipt|fixture-generate|fixture-verify`) subcommands for remote sign-intent pairing and approvals over Nostr.
 
 ## 8) Input Source, Stdin & Locking Rules
@@ -229,7 +229,9 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 1. For `psbt analyze`, `psbt sign`, `psbt broadcast`, `sale review`, and `sale authorize`, exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin` is required. For `psbt sign-batch`, exactly one of `--batch`, `--batch-file`, or `--batch-stdin` is required.
 2. `--password-stdin` cannot be combined with `--psbt-stdin`, `--batch-stdin`, `--message-stdin`, or `--passphrase-stdin`.
 3. `--passphrase-env` cannot be combined with `--passphrase-stdin`, and neither is permitted on watch-only `wallet import`.
-4. Profile locking uses `fs2` OS advisory exclusive locks (`try_lock_exclusive`) and is acquired only on mutating commands (`wallet init|import|migrate`, `sync chain|ordinals`, `psbt create|sign|broadcast`, non-dry-run `psbt sign-batch`, non-dry-run `sale authorize`, `rune send`, `address --new`, `account use`, `snapshot save|restore`, `scenario *`, plus brief persistence lock in `wait balance`). Read-only commands (`wallet info`, `balance`, `utxo list`, `rune list`, `inscription list`, `tx list`, `psbt analyze`, `sale review`, dry-run `sale authorize`, dry-run `psbt sign-batch`, `message sign|verify`, `policy show`, `schema`, `doctor`, `wait tx-confirmed`) do not acquire an exclusive profile lock.
+4. The profile advisory lock serializes transfer reservations, approval, grant changes, execution, status refresh, replay claims and bound MCP dispatch. A busy profile can return `profile_locked`. A process lock ends when the command returns. Transfer reservations persist across processes.
+
+See [the 0.7 transfer contract](./AGENT_TRANSFERS.md) for request fields, receipts, grant limits and recovery. See [SCHEMAS.md](./SCHEMAS.md) for inventory and tool schemas.
 
 ## 9) Security & Policy Contract
 

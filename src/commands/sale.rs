@@ -146,6 +146,13 @@ async fn execute_sale_flow(
         (None, None) => None,
     };
 
+    if !params.dry_run {
+        crate::transfer::check_reservations(cli, &sale_psbt_b64)?;
+        if let Some(parent) = &parent_psbt_b64 {
+            crate::transfer::check_reservations(cli, parent)?;
+        }
+    }
+
     // Parse caller's explicit disposed-asset declarations early so bad syntax fails fast.
     let declared_runes = parse_dispose_runes(params.dispose_runes)?;
     let declared_inscriptions = parse_dispose_inscriptions(params.dispose_inscriptions)?;

@@ -212,6 +212,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 });
             }
 
+            crate::transfer::check_reservations(cli, &source)?;
             let options = SignOptions {
                 sign_inputs: if sign_input_indices.is_empty() {
                     None
@@ -263,6 +264,9 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             let mut policy_by_id = Vec::with_capacity(entries.len());
 
             for item in &entries {
+                if !dry_run {
+                    crate::transfer::check_reservations(cli, &item.psbt)?;
+                }
                 if item.id.trim().is_empty()
                     || item.id.len() > 64
                     || !item
@@ -419,6 +423,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 });
             }
 
+            crate::transfer::check_reservations(cli, &source)?;
             // Do NOT wrap wallet.broadcast() in outer with_network_retry:
             // zinc-core already performs single-broadcast ambiguous reconciliation safely.
             let esplora_url = session.runtime_esplora_url.clone();
@@ -455,7 +460,7 @@ pub(crate) fn compute_psbt_sha256(psbt_base64: &str) -> String {
     }
 }
 
-fn resolve_batch_json_source(
+pub(crate) fn resolve_batch_json_source(
     inline: Option<&str>,
     file: Option<&std::path::Path>,
     from_stdin: bool,

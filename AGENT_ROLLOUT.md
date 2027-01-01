@@ -1,3 +1,5 @@
+> Historical proposal. See [agent transfers](./AGENT_TRANSFERS.md) for current behavior.
+
 # Zinc CLI Agent-First Improvements — Phased Rollout
 
 *Inspired by [agcli](https://github.com/matthiasdebernardini/agcli) and "Designing Interfaces for AI Agents Instead of Humans"*

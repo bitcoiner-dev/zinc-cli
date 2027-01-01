@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.0] - 2027-01-01
+
+- Verify wallet return scripts on inscription, salvage and rare-sat transactions so internal value does not consume the external spending budget. The [live regression harness](demo/README.md#live-mixed-asset-regtest) reconciles all nine transfers with Bitcoin Core and Ord.
+- Fix cross-process cached spendability for rare sats and Rune carriers. Cached eligibility is now nullable. Use `portfolio inspect`, `balance --sync` or `utxo list --spendable-only`.
+- Validate full and partial Rune sends against exact intent. Add explicit raw and display strings, sendable balances and single-recipient batches.
+- Add inventory changes, asset explanations, rare-sat lookup and extraction, inscription send and salvage.
+- Add durable transfer plans, local review, rolling grants, input reservations, replay-safe execution and receipt refresh. See [migration and examples](./AGENT_TRANSFERS.md).
+- MCP now starts read-only. Opt into individual capabilities, discover typed schemas and use scoped requests. Test agent workflows through CLI processes and MCP stdio against local fixtures.
+
 ## [0.6.0] - 2026-04-06
 
 ### Added

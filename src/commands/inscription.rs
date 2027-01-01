@@ -1,15 +1,22 @@
 use crate::cli::{Cli, InscriptionAction, InscriptionArgs};
+use crate::commands::asset_plan::{self, Operation};
 use crate::error::AppError;
 use crate::load_wallet_session;
 use crate::output::CommandOutput;
 use zinc_core::ordinals::Inscription;
 
 pub async fn run(cli: &Cli, args: &InscriptionArgs) -> Result<CommandOutput, AppError> {
-    let session = load_wallet_session(cli)?;
-    let mut sorted_inscriptions = sort_inscriptions_latest_first(session.wallet.inscriptions());
-
     match &args.action {
+        InscriptionAction::Send { id, to, plan } => {
+            asset_plan::build(cli, Operation::Send { id, to }, plan).await
+        }
+        InscriptionAction::Salvage { outpoint, plan } => {
+            asset_plan::build(cli, Operation::Salvage(outpoint), plan).await
+        }
         InscriptionAction::List { limit } => {
+            let session = load_wallet_session(cli)?;
+            let mut sorted_inscriptions =
+                sort_inscriptions_latest_first(session.wallet.inscriptions());
             if let Some(n) = limit {
                 if *n == 0 {
                     return Err(AppError::Invalid(

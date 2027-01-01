@@ -47,11 +47,11 @@ function main(): void {
     `profile=${String(info.profile)} network=${String(info.network)} scheme=${String(info.scheme)}`
   );
 
-  runZinc(["sync", "chain"], cid);
-  runZinc(["sync", "ordinals"], cid);
-  const balance = runZinc(["balance"], cid);
-  const total = ((balance.total ?? {}) as Json).confirmed;
-  console.log(`confirmed_sats=${String(total)}`);
+  const inventory = runZinc(["portfolio", "inspect", "--limit", "1"], cid);
+  if ((inventory.verification as Json).verified !== true) {
+    throw new Error("Inventory verification required");
+  }
+  console.log(`spendable_sats=${String((inventory.summary as Json).spendable_sats)}`);
 }
 
 main();

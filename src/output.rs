@@ -103,8 +103,10 @@ pub enum CommandOutput {
     },
     Balance {
         total: BtcBalance,
-        spendable: BtcBalance,
-        inscribed_sats: u64,
+        spendable: Option<BtcBalance>,
+        inscribed_sats: Option<u64>,
+        synced: bool,
+        cached: bool,
     },
     AccountList {
         accounts: Vec<Account>,
@@ -217,6 +219,7 @@ pub enum CommandOutput {
         inscriptions: Vec<zinc_core::ordinals::Inscription>,
     },
     UtxoList {
+        reserved_outpoints: Vec<String>,
         utxos: Vec<zinc_core::wallet::UtxoItem>,
         cached: bool,
         synced: bool,
@@ -236,6 +239,9 @@ pub enum CommandOutput {
         analysis: Value,
         rune_id: String,
         amount: String,
+        amount_raw: String,
+        amount_display: Option<String>,
+        divisibility: Option<u8>,
         fee_sats: u64,
         vsize: u64,
         postage_sats: u64,
@@ -486,6 +492,33 @@ impl AgentPresenter {
 impl Presenter for AgentPresenter {
     fn render(&self, output: &CommandOutput) -> String {
         match output {
+            CommandOutput::UtxoList {
+                synced: false,
+                utxos,
+                reserved_outpoints,
+                ..
+            } => {
+                // Cached profiles only restore display data. Absence of an
+                // asset from this cache is never evidence of a clean output.
+                let mut rows = serde_json::json!(utxos);
+                if let Some(items) = rows.as_array_mut() {
+                    for row in items {
+                        for key in [
+                            "hasRareSats",
+                            "rareSatCount",
+                            "rareSats",
+                            "runes",
+                            "isInscribed",
+                            "hasInscription",
+                            "cardinalSalvageableSats",
+                        ] {
+                            row[key] = Value::Null;
+                        }
+                        row["eligibility"] = Value::String("unknown".into());
+                    }
+                }
+                serde_json::json!({"utxos":rows, "cached":true, "synced":false,"reserved_outpoints":reserved_outpoints}).to_string()
+            }
             CommandOutput::ConfigShow { config } => {
                 serde_json::to_string_pretty(config).unwrap_or_default()
             }
@@ -1342,6 +1375,7 @@ impl Presenter for HumanPresenter {
                 total,
                 spendable,
                 inscribed_sats,
+                ..
             } => {
                 let mut table = comfy_table::Table::new();
                 table.set_header(vec![
@@ -1357,19 +1391,19 @@ impl Presenter for HumanPresenter {
                     comfy_table::Cell::new(total.trusted_pending.to_string()),
                     comfy_table::Cell::new(total.untrusted_pending.to_string()),
                 ]);
-                table.add_row(vec![
-                    comfy_table::Cell::new("Spendable (Safe)"),
-                    comfy_table::Cell::new(spendable.confirmed.to_string()),
-                    comfy_table::Cell::new(spendable.trusted_pending.to_string()),
-                    comfy_table::Cell::new(spendable.untrusted_pending.to_string()),
-                ]);
-                table.add_row(vec![
-                    comfy_table::Cell::new("Inscribed/Protected"),
-                    comfy_table::Cell::new("-"),
-                    comfy_table::Cell::new("-"),
-                    comfy_table::Cell::new(inscribed_sats.to_string()),
-                ]);
-                format!("{table}")
+                if let Some(spendable) = spendable {
+                    table.add_row(vec![
+                        comfy_table::Cell::new("Spendable (confirmed cardinal)"),
+                        comfy_table::Cell::new(spendable.confirmed.to_string()),
+                        comfy_table::Cell::new("-"),
+                        comfy_table::Cell::new("-"),
+                    ]);
+                }
+                if let Some(sats) = inscribed_sats {
+                    format!("{table}\nInscribed sats {sats}")
+                } else {
+                    format!("{table}\nSpendability unknown in cached data. Run balance --sync.")
+                }
             }
             CommandOutput::AccountList { accounts } => {
                 let mut table = comfy_table::Table::new();
@@ -1898,6 +1932,7 @@ impl Presenter for HumanPresenter {
                 self.print_inscription_list(inscriptions)
             }
             CommandOutput::UtxoList {
+                reserved_outpoints,
                 utxos,
                 cached,
                 synced,
@@ -1933,11 +1968,18 @@ impl Presenter for HumanPresenter {
                     if tags.is_empty() && u.is_inscribed {
                         tags.push("protected");
                     }
-                    let status = if tags.is_empty() {
-                        "spendable".to_string()
-                    } else {
-                        tags.join(",")
-                    };
+                    let status =
+                        if reserved_outpoints.contains(&crate::commands::portfolio::outpoint(u)) {
+                            "reserved".to_string()
+                        } else if !synced {
+                            "unverified".to_string()
+                        } else if !u.confirmed && tags.is_empty() {
+                            "pending".to_string()
+                        } else if tags.is_empty() {
+                            "spendable".to_string()
+                        } else {
+                            tags.join(",")
+                        };
                     let addr = u
                         .address
                         .as_deref()
@@ -1955,7 +1997,7 @@ impl Presenter for HumanPresenter {
                 let mode_note = if *synced {
                     "live verified state"
                 } else if *cached {
-                    "cached local state (run 'sync ordinals' or pass --sync for live asset verification)"
+                    "cached local state (pass --sync for live asset verification)"
                 } else {
                     "local state"
                 };
@@ -2006,6 +2048,7 @@ impl Presenter for HumanPresenter {
                 inscription_risk,
                 rune_id,
                 amount,
+                amount_display,
                 fee_sats,
                 postage_sats,
                 ..
@@ -2022,7 +2065,10 @@ impl Presenter for HumanPresenter {
                 };
                 let mut out = format!("{}  {}\n", style("✓").green().bold(), title);
                 out.push_str(&format!("  {:<12} {}\n", style("Rune ID").dim(), rune_id));
-                out.push_str(&format!("  {:<12} {}\n", style("Amount").dim(), amount));
+                out.push_str(&format!("  {:<12} {}\n", style("Raw units").dim(), amount));
+                if let Some(display) = amount_display {
+                    out.push_str(&format!("  {:<12} {}\n", style("Display").dim(), display));
+                }
                 out.push_str(&format!("  {:<12} {} sats\n", style("Fee").dim(), fee_sats));
                 out.push_str(&format!(
                     "  {:<12} {} sats\n",
@@ -2309,8 +2355,10 @@ mod tests {
     fn balance_account_tx_psbt_sync_outputs_render() {
         let bal = CommandOutput::Balance {
             total: balance(),
-            spendable: balance(),
-            inscribed_sats: 546,
+            spendable: Some(balance()),
+            inscribed_sats: Some(546),
+            synced: true,
+            cached: false,
         };
         assert!(render_both(&bal).contains("Spendable"));
 
@@ -2345,6 +2393,7 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&agent).expect("valid json");
 
         let utxos = CommandOutput::UtxoList {
+            reserved_outpoints: vec![],
             utxos: vec![],
             cached: true,
             synced: false,
@@ -2368,6 +2417,9 @@ mod tests {
             analysis: serde_json::json!({}),
             rune_id: "840000:1".to_string(),
             amount: "100".to_string(),
+            amount_raw: "100".to_string(),
+            amount_display: Some("1".to_string()),
+            divisibility: Some(2),
             fee_sats: 300,
             vsize: 150,
             postage_sats: 546,

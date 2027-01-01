@@ -45,12 +45,10 @@ def main() -> None:
     info = run_zinc(["wallet", "info"], correlation_id=cid)
     print(f"profile={info.get('profile')} network={info.get('network')} scheme={info.get('scheme')}")
 
-    # Read-only snapshot flow
-    run_zinc(["sync", "chain"], correlation_id=cid)
-    run_zinc(["sync", "ordinals"], correlation_id=cid)
-    balance = run_zinc(["balance"], correlation_id=cid)
-    confirmed = balance.get("total", {}).get("confirmed")
-    print(f"confirmed_sats={confirmed}")
+    inventory = run_zinc(["portfolio", "inspect", "--limit", "1"], correlation_id=cid)
+    if inventory["verification"]["verified"] is not True:
+        raise RuntimeError("Inventory verification required")
+    print(f"spendable_sats={inventory['summary']['spendable_sats']}")
 
 
 if __name__ == "__main__":

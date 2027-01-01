@@ -138,6 +138,10 @@ pub struct Cli {
 
     #[arg(skip)]
     pub password: Option<String>,
+
+    #[cfg(feature = "mcp")]
+    #[arg(skip)]
+    pub mcp_binding: Option<crate::mcp::Binding>,
 }
 
 impl Cli {
@@ -157,7 +161,20 @@ pub enum Command {
     Wallet(WalletArgs),
     Sync(SyncArgs),
     Address(AddressArgs),
-    Balance,
+    /// Cached totals or verified spendability with --sync.
+    Balance(crate::assets_cli::BalanceArgs),
+    /// Inspect holdings and changes from a verified snapshot.
+    Portfolio(crate::assets_cli::PortfolioArgs),
+    /// Explain an asset and what shares its carrier.
+    Asset(crate::assets_cli::AssetArgs),
+    /// Locate or plan extraction of protected sats.
+    Sat(crate::assets_cli::SatArgs),
+    /// Reserve, review and execute a specific transfer.
+    Transfer(crate::transfer::TransferArgs),
+    /// Recover a transfer receipt after a restart.
+    Operation(crate::transfer::OperationArgs),
+    /// Manage time-limited transfer authority on the isolated signer.
+    Grant(crate::transfer::GrantArgs),
     Utxo(UtxoArgs),
     Rune(RuneArgs),
     Message(MessageArgs),
@@ -675,6 +692,22 @@ pub struct InscriptionArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum InscriptionAction {
+    /// Plan delivery of one inscription, refusing mixed protected outputs
+    Send {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        to: String,
+        #[command(flatten)]
+        plan: crate::assets_cli::PlanArgs,
+    },
+    /// Recover excess cardinal sats while retaining the inscription in this wallet
+    Salvage {
+        #[arg(long)]
+        outpoint: String,
+        #[command(flatten)]
+        plan: crate::assets_cli::PlanArgs,
+    },
     List {
         #[arg(long)]
         limit: Option<usize>,
@@ -695,7 +728,7 @@ pub enum UtxoAction {
         limit: Option<usize>,
         #[arg(
             long,
-            help = "Only include cardinal spendable UTXOs (exclude inscriptions, runes, and rare sats)"
+            help = "Require live verification and include only confirmed cardinal outputs"
         )]
         spendable_only: bool,
         #[arg(long, help = "Run live Esplora + Ord sync before listing UTXOs")]
@@ -718,17 +751,29 @@ pub enum RuneAction {
         #[arg(long, help = "Run live Esplora + Ord sync before listing Runes")]
         sync: bool,
     },
+    /// Show verified raw balances and the units held with inscriptions or rare sats
+    Sendable,
     /// Build an audited Rune transfer PSBT with live sync, spending guardrails, and Shield analysis
     Send {
         #[arg(long, help = "Rune ID (block:tx) or spaced/unspaced Rune name")]
         rune: String,
         #[arg(long, help = "Recipient Bitcoin address")]
         to: String,
+        #[arg(long, conflicts_with_all = ["amount_raw", "amount_display"],
+            required_unless_present_any = ["amount_raw", "amount_display"],
+            help = "Deprecated. Integers are raw base units, values with a dot are display units")]
+        amount: Option<String>,
         #[arg(
             long,
-            help = "Rune amount as decimal (e.g. 1.5 using divisibility) or raw u128 base units"
+            conflicts_with = "amount_display",
+            help = "Exact positive integer base units"
         )]
-        amount: String,
+        amount_raw: Option<String>,
+        #[arg(
+            long,
+            help = "Display units, including whole numbers, scaled by verified divisibility"
+        )]
+        amount_display: Option<String>,
         #[arg(long, help = "Fee rate in sat/vB (fractional values supported)")]
         fee_rate: f64,
         #[arg(long, help = "Write resulting PSBT base64 to file")]
@@ -737,6 +782,26 @@ pub enum RuneAction {
             long,
             help = "Preview PSBT, psbt_sha256, and Shield analysis without writing files or persisting state"
         )]
+        dry_run: bool,
+    },
+    /// Transfer several different Runes to one recipient in one audited PSBT
+    SendBatch {
+        #[arg(
+            long,
+            required_unless_present = "file",
+            conflicts_with = "file",
+            help = "JSON array of 2–32 items, each with rune and amount_raw or amount_display strings"
+        )]
+        batch: Option<String>,
+        #[arg(long, alias = "batch-file", help = "Read the JSON array from a file")]
+        file: Option<PathBuf>,
+        #[arg(long, help = "Recipient Bitcoin address for all Runes")]
+        to: String,
+        #[arg(long, help = "Fee rate in sat/vB")]
+        fee_rate: f64,
+        #[arg(long, help = "Write resulting PSBT base64 to file")]
+        out_file: Option<PathBuf>,
+        #[arg(long, help = "Preview without writing files or persisting state")]
         dry_run: bool,
     },
 }
@@ -901,6 +966,10 @@ pub enum PolicyAction {
 
 #[derive(Parser, Debug, Clone)]
 pub struct SchemaArgs {
+    /// Return just the matching command descriptions, argument types and effects
+    #[arg(long)]
+    pub compact: bool,
+
     /// Optional command path filter (e.g. "psbt create" or "balance")
     pub command: Vec<String>,
 }
@@ -916,7 +985,34 @@ pub struct McpArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpAction {
     /// Serve Zinc wallet tools over stdio JSON-RPC 2.0 (Model Context Protocol)
-    Serve,
+    Serve {
+        /// Add capabilities to the read-only baseline. Only grant needed actions
+        #[arg(long, value_enum, value_delimiter = ',')]
+        capabilities: Vec<McpCapability>,
+
+        /// Require this account. Otherwise bind to the active account at startup
+        #[arg(long)]
+        account_index: Option<u32>,
+    },
+}
+
+#[cfg(feature = "mcp")]
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpCapability {
+    /// Read balances, asset data and transaction information (always allowed)
+    Read,
+    /// Derive new addresses, sync state, build or cancel unsigned plans
+    Plan,
+    /// Execute an approved plan without exporting the signed PSBT
+    Execute,
+    /// Sign arbitrary policy-compliant PSBTs and export signatures
+    Sign,
+    /// Submit policy-compliant transactions
+    Broadcast,
+    /// Sign BIP-322 proofs
+    Message,
+    /// Authorize carrier-disposal listings
+    Sale,
 }
 
 #[cfg(test)]

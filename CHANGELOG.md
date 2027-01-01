@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.7.1] - 2027-01-01
+
+### Fixed
+- **Batch foreign-input review & split-and-buy batches (`psbt sign-batch`):**
+  - Runs `zinc-core`'s authenticated `capture_generic_psbt_review` -> `resolve` -> `apply_generic_psbt_review` pipeline for batch entries with foreign inputs or Rune mints before `preflight_psbt_batch_plan`, enabling strict-mode marketplace purchases and 2-entry split + purchase batches without `generic.review_required` failures.
+  - Resolves unconfirmed parent prevouts from deterministic earlier entries in the same batch before falling back to Esplora, and maps `REVIEW_BLOCKED_V1:*` / `generic.*` / `parent.*` core errors to semantic `policy` (exit `14`) or `invalid` (exit `2`) errors.
+- **Spending policy wallet-owned return exclusion (`max_sats_per_tx` & `allowed_recipients`):**
+  - Marks outputs returning to wallet-owned Taproot/payment receive or change addresses (indices `0..=20` plus known UTXO scripts) as change before evaluating `SpendingPolicy` on `psbt create`, `psbt sign`, `psbt sign-batch`, and `psbt broadcast` (preserving explicit `--to` charges on self-sends).
+  - Prevents wallet change returned to an external receive address from counting against `max_sats_per_tx` or triggering `allowed_recipients` rejections during marketplace purchases.
+- **Authenticated Esplora prevout auto-fetch (`non_witness_utxo`):**
+  - Automatically fetches missing `non_witness_utxo` prevout transactions from Esplora (`/tx/{txid}/raw` with `/tx/{txid}/hex` fallback, bounded to 32 unique txids and 400 KiB per tx) in live `psbt analyze`, `psbt sign`, and `psbt sign-batch`.
+  - Cryptographically verifies `tx.compute_txid() == expected_txid`, output index bounds, and exact `witness_utxo` equality, failing closed with `invalid_input` (exit `2`) on any mismatch.
+- **Live-sync cache persistence on read and dry-run commands:**
+  - Persists updated BDK chain state and sealed Ord caches under a brief advisory profile lock after live reconciliation in `utxo list --sync`, `balance --sync`, `portfolio`/`asset`/`sat`/`inscription` live commands, `rune list --sync`, `rune sendable`, `rune send --dry-run`, live `psbt analyze`, `sale review`, and `sale authorize --dry-run`, avoiding redundant full rescans on subsequent runs.
+- **Key-path `tap_internal_key` autofill & actionable errors (`sale review` / `sale authorize`):**
+  - Auto-fills missing `PSBT_IN_TAP_INTERNAL_KEY` for wallet-owned key-path P2TR sale inputs (scanning indices `0..=20` when `tap_scripts` and `tap_merkle_root` are absent).
+  - Never auto-fills script-path lockbox inputs (still safely rejected with `sale_lockbox_unsafe`), and maps missing-key errors to clear `invalid_input` guidance referencing `tap_internal_key`.
+
 ## [0.7.0] - 2027-01-01
 
 - Verify wallet return scripts on inscription, salvage and rare-sat transactions so internal value does not consume the external spending budget. The [live regression harness](demo/README.md#live-mixed-asset-regtest) reconciles all nine transfers with Bitcoin Core and Ord.

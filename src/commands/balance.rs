@@ -11,6 +11,9 @@ pub async fn run(cli: &Cli, args: &BalanceArgs) -> Result<CommandOutput, AppErro
     let (spendable, inscribed_sats) = if args.sync {
         sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
             .await?;
+        if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+            let _ = crate::persist_wallet_session(&mut session);
+        }
         ensure_verified(&session.wallet)?;
         let utxos = session.wallet.list_utxos();
         let reserved = crate::transfer::reserved_inputs(cli)?;

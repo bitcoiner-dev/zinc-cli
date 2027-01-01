@@ -33,6 +33,10 @@ use zinc_core::{SignOptions, ZincWallet};
 /// Bounded address index window for verifying wallet ownership of a lockbox Taproot internal key.
 const LOCKBOX_INTERNAL_KEY_SCAN_WINDOW: u32 = 20;
 
+/// Inclusive upper bound (`0..=20`) when scanning derived wallet Taproot keys to auto-fill
+/// a missing `PSBT_IN_TAP_INTERNAL_KEY` on a key-path P2TR sale input.
+const TAP_INTERNAL_KEY_SCAN_MAX_INDEX: u32 = 20;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SaleLockboxInfo {
     pub is_script_path: bool,
@@ -134,7 +138,7 @@ async fn execute_sale_flow(
         ));
     }
 
-    let sale_psbt_b64 = resolve_psbt_source(params.psbt, params.psbt_file, params.psbt_stdin)?;
+    let mut sale_psbt_b64 = resolve_psbt_source(params.psbt, params.psbt_file, params.psbt_stdin)?;
     let parent_psbt_b64 = match (params.parent_psbt, params.parent_psbt_file) {
         (Some(_), Some(_)) => {
             return Err(AppError::Invalid(
@@ -157,7 +161,7 @@ async fn execute_sale_flow(
     let declared_runes = parse_dispose_runes(params.dispose_runes)?;
     let declared_inscriptions = parse_dispose_inscriptions(params.dispose_inscriptions)?;
 
-    let sale_psbt = decode_psbt(&sale_psbt_b64)?;
+    let mut sale_psbt = decode_psbt(&sale_psbt_b64)?;
     if sale_psbt.inputs.len() != 1 {
         return Err(AppError::Invalid(format!(
             "sale authorization requires a 1-input PSBT (got {} inputs)",
@@ -170,6 +174,11 @@ async fn execute_sale_flow(
     let mut session = load_wallet_session(cli)?;
     session.require_seed_mode()?;
     let svc = service_config(cli);
+
+    // Auto-fill missing PSBT_IN_TAP_INTERNAL_KEY on wallet-owned key-path P2TR inputs.
+    if maybe_fill_wallet_tap_internal_key(&session.wallet, &mut sale_psbt)? {
+        sale_psbt_b64 = B64.encode(sale_psbt.serialize());
+    }
 
     // Pre-check lockbox Taproot tree & wallet-owned internal key for script-path sales.
     let lockbox = inspect_and_verify_lockbox(&session.wallet, &sale_psbt)?;
@@ -304,6 +313,9 @@ async fn execute_sale_flow(
         .map_err(|e| AppError::Internal(format!("failed to serialize lockbox info: {e}")))?;
 
     if params.dry_run {
+        if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+            let _ = persist_wallet_session(&mut session);
+        }
         let psbt_sha256 = compute_psbt_sha256(&sale_psbt_b64);
         return Ok(CommandOutput::SaleAuthorize {
             psbt: sale_psbt_b64,
@@ -575,8 +587,14 @@ pub(crate) fn inspect_and_verify_lockbox(
         AppError::Policy("sale lockbox unsafe: invalid P2TR output key".to_string())
     })?;
 
-    // All control blocks must agree on a single internal key, matching tap_internal_key if set.
-    let mut shared_internal: Option<XOnlyPublicKey> = record.tap_internal_key;
+    // Lockbox script-path sales MUST explicitly provide tap_internal_key, and all control
+    // blocks must agree with it.
+    let explicit_internal = record.tap_internal_key.ok_or_else(|| {
+        AppError::Policy(
+            "sale lockbox unsafe: missing PSBT_IN_TAP_INTERNAL_KEY (tap_internal_key) on script-path input #0"
+                .to_string(),
+        )
+    })?;
     let mut leaf_hashes = Vec::new();
     let mut known_nodes: BTreeSet<TapNodeHash> = BTreeSet::new();
 
@@ -592,24 +610,17 @@ pub(crate) fn inspect_and_verify_lockbox(
                     .to_string(),
             ));
         }
-        match shared_internal {
-            Some(expected) if expected != control.internal_key => {
-                return Err(AppError::Policy(
-                    "sale lockbox unsafe: conflicting Taproot internal keys across leaves"
-                        .to_string(),
-                ));
-            }
-            None => shared_internal = Some(control.internal_key),
-            Some(_) => {}
+        if explicit_internal != control.internal_key {
+            return Err(AppError::Policy(
+                "sale lockbox unsafe: conflicting Taproot internal keys across leaves".to_string(),
+            ));
         }
         let leaf_hash = TapLeafHash::from_script(script, *version);
         leaf_hashes.push(leaf_hash.to_string());
         known_nodes.insert(TapNodeHash::from(leaf_hash));
     }
 
-    let internal_key = shared_internal.ok_or_else(|| {
-        AppError::Policy("sale lockbox unsafe: missing Taproot internal key".to_string())
-    })?;
+    let internal_key = explicit_internal;
 
     // Invariant 1: wallet-owned internal key (guarantees unilateral on-chain cancel/recovery).
     if !is_wallet_owned_taproot_internal_key(wallet, internal_key) {
@@ -701,8 +712,71 @@ fn is_wallet_owned_taproot_internal_key(wallet: &ZincWallet, candidate: XOnlyPub
     false
 }
 
+fn parse_taproot_xonly_hex(pub_hex: &str) -> Option<XOnlyPublicKey> {
+    let bytes = hex::decode(pub_hex.trim()).ok()?;
+    match bytes.len() {
+        33 => XOnlyPublicKey::from_slice(&bytes[1..33]).ok(),
+        32 => XOnlyPublicKey::from_slice(&bytes).ok(),
+        _ => None,
+    }
+}
+
+/// Auto-fill missing `PSBT_IN_TAP_INTERNAL_KEY` on input #0 for wallet-owned key-path P2TR inputs.
+///
+/// Never modifies script-path lockbox inputs (`!tap_scripts.is_empty()`), which must provide
+/// explicit `tap_internal_key`, `tap_merkle_root`, and `tap_scripts`.
+pub(crate) fn maybe_fill_wallet_tap_internal_key(
+    wallet: &ZincWallet,
+    psbt: &mut Psbt,
+) -> Result<bool, AppError> {
+    let Some(input) = psbt.inputs.first() else {
+        return Ok(false);
+    };
+
+    if !input.tap_scripts.is_empty() || input.tap_internal_key.is_some() {
+        return Ok(false);
+    }
+
+    let prevout_spk = match psbt.spend_utxo(0) {
+        Ok(txout) => txout.script_pubkey.clone(),
+        Err(_) => {
+            return Err(AppError::Invalid(
+                "sale PSBT input #0 is missing PSBT_IN_TAP_INTERNAL_KEY (tap_internal_key) and has no prevout (witness_utxo/non_witness_utxo) to match against derived wallet Taproot keys (indices 0..=20)"
+                    .to_string(),
+            ));
+        }
+    };
+
+    if prevout_spk.is_p2tr() && input.tap_merkle_root.is_none() {
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        for index in 0..=TAP_INTERNAL_KEY_SCAN_MAX_INDEX {
+            let Ok(pub_hex) = wallet.get_taproot_public_key(index) else {
+                continue;
+            };
+            let Some(candidate_xonly) = parse_taproot_xonly_hex(&pub_hex) else {
+                continue;
+            };
+            if ScriptBuf::new_p2tr(&secp, candidate_xonly, None) == prevout_spk {
+                psbt.inputs[0].tap_internal_key = Some(candidate_xonly);
+                return Ok(true);
+            }
+        }
+    }
+
+    Err(AppError::Invalid(
+        "sale PSBT input #0 is missing PSBT_IN_TAP_INTERNAL_KEY (tap_internal_key) and its scriptPubKey did not match any derived wallet Taproot key (indices 0..=20); provide tap_internal_key explicitly in the PSBT"
+            .to_string(),
+    ))
+}
+
 fn map_sale_core_error(message: String) -> AppError {
     let lower = message.to_ascii_lowercase();
+    if lower.contains("authorization.missing_key") {
+        return AppError::Invalid(
+            "sale PSBT input is missing PSBT_IN_TAP_INTERNAL_KEY (tap_internal_key): provide tap_internal_key explicitly for Taproot sale inputs"
+                .to_string(),
+        );
+    }
     if lower.starts_with("authorization.")
         || lower.starts_with("signing.")
         || lower.starts_with("sale.")
@@ -717,10 +791,28 @@ fn map_sale_core_error(message: String) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_dispose_inscriptions, parse_dispose_runes, resolve_sale_sighash};
+    use super::{
+        inspect_and_verify_lockbox, map_sale_core_error, maybe_fill_wallet_tap_internal_key,
+        parse_dispose_inscriptions, parse_dispose_runes, parse_taproot_xonly_hex,
+        resolve_sale_sighash,
+    };
+    use crate::error::AppError;
     use bitcoin::hashes::Hash;
     use bitcoin::psbt::{Psbt, PsbtSighashType};
-    use bitcoin::{OutPoint, Transaction, TxIn, Txid};
+    use bitcoin::taproot::{LeafVersion, TaprootBuilder};
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+    use zinc_core::{AddressScheme, Network, WalletBuilder, ZincMnemonic, ZincWallet};
+
+    const TEST_MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn test_wallet() -> ZincWallet {
+        let mnemonic = ZincMnemonic::parse(TEST_MNEMONIC).expect("mnemonic");
+        WalletBuilder::from_mnemonic(Network::Regtest, &mnemonic)
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .expect("wallet")
+    }
 
     fn one_input_psbt(sighash: Option<u32>) -> Psbt {
         let tx = Transaction {
@@ -735,6 +827,117 @@ mod tests {
         let mut psbt = Psbt::from_unsigned_tx(tx).expect("psbt");
         psbt.inputs[0].sighash_type = sighash.map(PsbtSighashType::from_u32);
         psbt
+    }
+
+    #[test]
+    fn maybe_fill_wallet_tap_internal_key_autofills_wallet_keypath_p2tr() {
+        let wallet = test_wallet();
+        let expected_xonly =
+            parse_taproot_xonly_hex(&wallet.get_taproot_public_key(0).expect("taproot key"))
+                .expect("xonly");
+        let mut psbt = one_input_psbt(Some(0x83));
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(546),
+            script_pubkey: wallet.peek_taproot_address(0).script_pubkey(),
+        });
+        assert!(psbt.inputs[0].tap_internal_key.is_none());
+
+        let filled = maybe_fill_wallet_tap_internal_key(&wallet, &mut psbt).expect("autofill");
+        assert!(filled);
+        assert_eq!(psbt.inputs[0].tap_internal_key, Some(expected_xonly));
+    }
+
+    #[test]
+    fn maybe_fill_wallet_tap_internal_key_rejects_foreign_p2tr_with_clear_error() {
+        let wallet = test_wallet();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let foreign_sk =
+            bitcoin::secp256k1::SecretKey::from_slice(&[0x42u8; 32]).expect("secret key");
+        let (foreign_xonly, _) = foreign_sk.x_only_public_key(&secp);
+        let mut psbt = one_input_psbt(Some(0x83));
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(546),
+            script_pubkey: ScriptBuf::new_p2tr(&secp, foreign_xonly, None),
+        });
+
+        let err = maybe_fill_wallet_tap_internal_key(&wallet, &mut psbt)
+            .expect_err("foreign P2TR without tap_internal_key must fail");
+        match err {
+            AppError::Invalid(msg) => {
+                assert!(
+                    msg.contains("tap_internal_key"),
+                    "expected tap_internal_key guidance, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("authorization.missing_key"),
+                    "must not leak raw authorization.missing_key: {msg}"
+                );
+            }
+            other => panic!("expected AppError::Invalid, got {other:?}"),
+        }
+        assert!(psbt.inputs[0].tap_internal_key.is_none());
+    }
+
+    #[test]
+    fn maybe_fill_wallet_tap_internal_key_does_not_autofill_script_path_lockbox() {
+        let wallet = test_wallet();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let seller_xonly =
+            parse_taproot_xonly_hex(&wallet.get_taproot_public_key(0).expect("taproot key"))
+                .expect("xonly");
+        let leaf_script = ScriptBuf::from_bytes(vec![0x51]); // OP_1
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, leaf_script.clone())
+            .expect("leaf")
+            .finalize(&secp, seller_xonly)
+            .expect("finalize");
+        let control_block = spend_info
+            .control_block(&(leaf_script.clone(), LeafVersion::TapScript))
+            .expect("control block");
+
+        let mut psbt = one_input_psbt(Some(0x83));
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(546),
+            script_pubkey: ScriptBuf::new_p2tr(&secp, seller_xonly, spend_info.merkle_root()),
+        });
+        psbt.inputs[0].tap_merkle_root = spend_info.merkle_root();
+        psbt.inputs[0]
+            .tap_scripts
+            .insert(control_block, (leaf_script, LeafVersion::TapScript));
+        // Deliberately omit tap_internal_key on script-path lockbox input.
+        assert!(psbt.inputs[0].tap_internal_key.is_none());
+
+        let filled = maybe_fill_wallet_tap_internal_key(&wallet, &mut psbt)
+            .expect("script-path should not be touched by key-path autofill");
+        assert!(!filled);
+        assert!(
+            psbt.inputs[0].tap_internal_key.is_none(),
+            "script-path lockbox tap_internal_key must never be auto-filled"
+        );
+
+        // Lockbox verification must still reject the missing explicit tap_internal_key safely.
+        let lockbox_err = inspect_and_verify_lockbox(&wallet, &psbt)
+            .expect_err("script-path lockbox without tap_internal_key must be rejected");
+        match lockbox_err {
+            AppError::Policy(msg) => {
+                assert!(
+                    msg.contains("tap_internal_key"),
+                    "expected tap_internal_key in lockbox error, got: {msg}"
+                );
+            }
+            other => panic!("expected AppError::Policy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_sale_core_error_translates_missing_key_to_actionable_invalid() {
+        let err = map_sale_core_error("authorization.missing_key".to_string());
+        match err {
+            AppError::Invalid(msg) => {
+                assert!(msg.contains("tap_internal_key"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected AppError::Invalid, got {other:?}"),
+        }
     }
 
     #[test]

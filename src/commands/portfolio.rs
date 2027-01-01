@@ -25,6 +25,9 @@ pub(crate) async fn reconcile(cli: &Cli) -> Result<Inventory, AppError> {
     let mut session = load_wallet_session(cli)?;
     let live = sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
         .await?;
+    if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+        let _ = crate::persist_wallet_session(&mut session);
+    }
     ensure_verified(&session.wallet)?;
     let mut outputs = session.wallet.list_utxos();
     outputs.sort_by(|a, b| (&a.txid, a.vout).cmp(&(&b.txid, b.vout)));

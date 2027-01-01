@@ -97,7 +97,7 @@ When `--idempotency-key` is passed on a mutating command, success envelopes also
 - `address taproot` / `address payment`:
   - `type` (`"taproot" | "payment"`), `address` (`string`)
 - `balance` returns `total`, `spendable`, `inscribed_sats`, `cached` and `synced`. Balance objects contain `immature`, `trusted_pending`, `untrusted_pending` and `confirmed` in sats. A cached read returns `null` for `spendable` and `inscribed_sats`. Use `--sync` for verified values. Only confirmed cardinal outputs count toward `spendable.confirmed`.
-- `utxo list` returns `utxos`, `reserved_outpoints`, `cached` and `synced`. Rows use Core's camelCase fields such as `valueSats`, `hasRareSats`, `inscriptionIds` and `inscriptionOffsets`. Cached rows report `eligibility: "unknown"` and nullable protection fields. `--spendable-only` always reconciles live and filters to confirmed cardinal outputs.
+- `utxo list` returns `utxos`, `reserved_outpoints`, `cached` and `synced`. Rows use Core's camelCase fields such as `valueSats`, `hasRareSats`, `inscriptionIds` and `inscriptionOffsets`. Cached rows report `eligibility: "unknown"` and nullable protection fields. `--spendable-only` always reconciles live and filters to confirmed cardinal outputs; live `--sync` reads persist updated BDK and sealed Ord caches for subsequent calls.
 - `inscription list` returns `inscriptions`, newest first from the local display cache.
 - `rune list` returns `runes` (`RuneBalanceDisplay[]`), `cached` and `synced`.
 - `rune sendable` returns `runes`, `cached`, `synced` and `ord_indexed_height`. Each row has `rune_id`, `divisibility`, `total`, `sendable`, `reserved`, `unconfirmed`, `held_with_inscriptions` and `held_with_rare_sats`. Unit quantities use raw integer strings.
@@ -129,14 +129,18 @@ Live inventory commands include a `verification` object with `profile`, `network
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`)
 - `psbt analyze`:
   - `analysis` (`AnalysisResult` from Ordinal/Rune Shield), `safe_to_send` (`bool`), `inscription_risk` (`"none" | "low" | "medium" | "high" | "unknown"`), `policy_reasons` (`string[]`), `policy` (`{ safe_to_send, inscription_risk, reasons }`)
+  - Live mode (default, without `--offline`) persists updated sync caches and auto-fetches missing `non_witness_utxo` prevouts from Esplora with txid and `witness_utxo` verification.
 - `psbt sign`:
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
+  - Auto-fetches missing `non_witness_utxo` prevouts from Esplora (failing closed on mismatch) and excludes wallet-owned return/change outputs from `max_sats_per_tx` and `allowed_recipients`.
 - `psbt sign-batch`:
   - `entries` (`Array<{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }>`), `dry_run` (`bool`), `request_sha256` (`hex`)
+  - Resolves missing prevouts from earlier deterministic batch entries first (enabling split + purchase batches) then Esplora, and runs authenticated generic PSBT review for entries with foreign inputs or Rune mints.
 - `psbt broadcast`:
   - `txid` (`string`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`)
 - `sale review` / `sale authorize`:
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `sighash` (`u8`: `131` or `129`), `carrier_value_sats` (`u64`), `committed_owned_payment_sats` (`u64`), `minimum_proceeds_sats` (`u64`), `payment_exclusivity` (`string`), `future_fee_verified` (`bool`), `asset_destination_verified` (`bool`), `authorized_inputs` (`Array<{ input_index, outpoint, value_sats, sighash, signing_address, inscriptions, runes, conditions }>`), `lockbox` (`{ is_script_path, internal_key?, internal_key_owned_by_wallet, script_tree_fully_disclosed, disclosed_leaf_count, opaque_sibling_hashes, leaf_hashes }`), `review_id` (`string`), `request_sha256` (`hex`), `analysis` (`AnalysisResult`)
+  - Missing `tap_internal_key` is auto-filled for wallet-owned key-path P2TR inputs (indices `0..=20`); script-path lockbox inputs always require an explicit `tap_internal_key`.
 - `rune send`:
   - `psbt` (`base64`), `psbt_sha256` (`hex`), `dry_run` (`bool`), `safe_to_send` (`bool`), `inscription_risk` (`string`), `policy_reasons` (`string[]`), `analysis` (`AnalysisResult`), `rune_id` (`string`), `amount` (`string`, raw `u128` base units), `fee_sats` (`u64`), `vsize` (`u64`), `postage_sats` (`u64`), `intent` (`RuneTransferIntent`), `amount_raw` (string), `amount_display` (string or null), `divisibility` (integer or null)
 - `rune send-batch` returns the same transaction fields with a batch intent and a `transfers` array replacing the per-Rune fields. Each entry identifies `rune_id`, `amount_raw`, `amount_display`, `divisibility` and `recipient_vout`. For both commands prefer an explicit `amount_raw` or `amount_display` string and avoid floating point conversions.

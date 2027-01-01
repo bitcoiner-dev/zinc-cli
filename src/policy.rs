@@ -8,12 +8,16 @@ use crate::error::AppError;
 use crate::paths::data_dir;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zinc_core::ordinals::shield::AnalysisResult;
+use zinc_core::ZincWallet;
 
 pub const SYSTEM_POLICY_PATH: &str = "/etc/zinc-cli/policy.json";
+
+/// Bounded address index window scanned when detecting wallet-owned return scripts.
+const WALLET_OWNED_SCRIPT_SCAN_WINDOW: u32 = 20;
 
 /// Declarative operator/user spending guardrails.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -189,6 +193,14 @@ impl SpendingPolicy {
     /// Enforce all configured guardrails against `ctx`.
     /// Never bypassed by `--policy-mode warn`.
     pub fn enforce(&self, ctx: &SpendingCheckContext<'_>) -> Result<(), AppError> {
+        self.enforce_inner(ctx, false)
+    }
+
+    fn enforce_inner(
+        &self,
+        ctx: &SpendingCheckContext<'_>,
+        all_outputs_wallet_owned: bool,
+    ) -> Result<(), AppError> {
         let mut violations = Vec::new();
 
         if let Some(allowed) = &self.allowed_networks {
@@ -247,10 +259,12 @@ impl SpendingPolicy {
         if let Some(allowed_recipients) = &self.allowed_recipients {
             let allowset: BTreeSet<&str> = allowed_recipients.iter().map(|s| s.trim()).collect();
             if ctx.recipients.is_empty() {
-                violations.push(
-                    "allowed_recipients is configured but transaction has no identifiable recipient address"
-                        .to_string(),
-                );
+                if !all_outputs_wallet_owned {
+                    violations.push(
+                        "allowed_recipients is configured but transaction has no identifiable recipient address"
+                            .to_string(),
+                    );
+                }
             } else {
                 for recipient in ctx.recipients {
                     let trimmed = recipient.trim();
@@ -325,14 +339,70 @@ impl SpendingPolicy {
     }
 }
 
+/// Collect hex-encoded `scriptPubKey`s owned by `wallet` across receive and change
+/// indices `0..=20` (both Taproot and payment branches) plus every currently known UTXO address.
+#[must_use]
+pub fn wallet_owned_script_hexes(wallet: &ZincWallet) -> HashSet<String> {
+    let mut scripts = HashSet::new();
+    let network = wallet.network();
+    for idx in 0..=WALLET_OWNED_SCRIPT_SCAN_WINDOW {
+        scripts.insert(hex::encode(
+            wallet.peek_taproot_address(idx).script_pubkey().as_bytes(),
+        ));
+        if let Some(pay_addr) = wallet.peek_payment_address(idx) {
+            scripts.insert(hex::encode(pay_addr.script_pubkey().as_bytes()));
+        }
+        for change_addr in wallet.peek_change_addresses(idx) {
+            scripts.insert(hex::encode(change_addr.script_pubkey().as_bytes()));
+        }
+    }
+    for utxo in wallet.list_utxos() {
+        if let Some(addr_str) = utxo.address {
+            if let Ok(unchecked) =
+                addr_str.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            {
+                if let Ok(addr) = unchecked.require_network(network) {
+                    scripts.insert(hex::encode(addr.script_pubkey().as_bytes()));
+                }
+            }
+        }
+    }
+    scripts
+}
+
+/// Mark outputs paying back to any script in `owned_scripts` with `is_change = true`.
+pub fn mark_owned_scripts_as_change(
+    owned_scripts: &HashSet<String>,
+    analysis: &mut AnalysisResult,
+) {
+    for output in &mut analysis.outputs {
+        if !output.is_change && owned_scripts.contains(&output.script_pubkey.to_ascii_lowercase()) {
+            output.is_change = true;
+        }
+    }
+}
+
+/// Mark outputs paying back to any wallet-owned script (including external payment/taproot
+/// receive addresses that Core does not flag as internal-keychain change) with `is_change = true`.
+///
+/// Ensures `max_sats_per_tx` counts only external satoshis leaving the wallet and
+/// `allowed_recipients` does not reject the wallet's own return/change outputs.
+pub fn mark_wallet_owned_outputs_as_change(wallet: &ZincWallet, analysis: &mut AnalysisResult) {
+    let owned_scripts = wallet_owned_script_hexes(wallet);
+    mark_owned_scripts_as_change(&owned_scripts, analysis);
+}
+
 /// Extract spending facts from a Shield [`AnalysisResult`].
+///
+/// Returns `(external_sats, external_recipients, touches_protected_assets)`.
+/// Pure wallet-internal splits/consolidations (where every non-`OP_RETURN` output is
+/// marked `is_change`) yield `external_sats == 0` and an empty `external_recipients` list.
 pub fn extract_analysis_spending_facts(
     analysis: &AnalysisResult,
     force_protected_assets: bool,
 ) -> (u64, Vec<String>, bool) {
     let mut external_sats: u64 = 0;
     let mut recipients = Vec::new();
-    let has_change_flags = analysis.outputs.iter().any(|o| o.is_change);
 
     for out in &analysis.outputs {
         if out.is_change {
@@ -344,15 +414,6 @@ pub fn extract_analysis_spending_facts(
             recipients.push(addr.clone());
         } else if out.value > 0 {
             external_sats = external_sats.saturating_add(out.value);
-        }
-    }
-
-    // If every output is wallet change (e.g. self-transfer/consolidation), external spend is 0.
-    if has_change_flags && recipients.is_empty() && external_sats == 0 {
-        for out in &analysis.outputs {
-            if let Some(addr) = &out.address {
-                recipients.push(addr.clone());
-            }
         }
     }
 
@@ -370,6 +431,23 @@ pub fn extract_analysis_spending_facts(
     (external_sats, recipients, touches_protected_assets)
 }
 
+/// Returns `true` when every non-`OP_RETURN` output in `analysis` is flagged as wallet-owned
+/// (`is_change == true`) and there is at least one such output, with zero external sats leaving
+/// the wallet (e.g., a wallet-internal UTXO split or consolidation).
+fn is_pure_wallet_internal_tx(
+    analysis: &AnalysisResult,
+    external_sats: u64,
+    external_recipients: &[String],
+) -> bool {
+    external_sats == 0
+        && external_recipients.is_empty()
+        && analysis.outputs.iter().any(|o| o.is_change)
+        && analysis
+            .outputs
+            .iter()
+            .all(|o| o.is_change || (o.address.is_none() && o.value == 0))
+}
+
 /// Enforce the effective spending policy for a Shield-analyzed PSBT.
 pub fn enforce_policy_for_analysis(
     config: &ServiceConfig<'_>,
@@ -385,6 +463,7 @@ pub fn enforce_policy_for_analysis(
     }
     let (spend_sats, recipients, touches_protected_assets) =
         extract_analysis_spending_facts(analysis, force_protected_assets);
+    let all_outputs_wallet_owned = is_pure_wallet_internal_tx(analysis, spend_sats, &recipients);
     let ctx = SpendingCheckContext {
         network,
         is_broadcast,
@@ -394,7 +473,9 @@ pub fn enforce_policy_for_analysis(
         recipients: &recipients,
         touches_protected_assets,
     };
-    loaded.effective.enforce(&ctx)
+    loaded
+        .effective
+        .enforce_inner(&ctx, all_outputs_wallet_owned)
 }
 
 /// Path to the user-level spending policy file (`<data_dir>/policy.json`).
@@ -711,5 +792,345 @@ mod tests {
             .expect_err("disallowed network must block sale authorization");
         assert_eq!(wrong_net.exit_code(), 14);
         assert!(wrong_net.to_string().contains("allowed_networks"));
+    }
+
+    #[test]
+    fn mark_owned_scripts_as_change_excludes_wallet_return_from_max_sats_and_recipients() {
+        use std::collections::HashMap;
+        use zinc_core::ordinals::shield::{OutputInfo, WarningLevel};
+
+        let seller_spk = "5120".to_string() + &"aa".repeat(32);
+        let buyer_pay_return_spk = "0014".to_string() + &"bb".repeat(20);
+        let buyer_tap_receive_spk = "5120".to_string() + &"cc".repeat(32);
+
+        let mut analysis = AnalysisResult {
+            wallet_bound: None,
+            warning_level: WarningLevel::Safe,
+            new_inscriptions: vec![],
+            inscriptions_burned: vec![],
+            inscription_destinations: HashMap::new(),
+            fee_sats: 1_000,
+            warnings: vec![],
+            findings: vec![],
+            inputs: vec![],
+            outputs: vec![
+                OutputInfo {
+                    vout: 0,
+                    value: 100_000,
+                    script_pubkey: seller_spk,
+                    address: Some("bcrt1pseller".to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 1,
+                    value: 899_000,
+                    script_pubkey: buyer_pay_return_spk.clone(),
+                    address: Some("bcrt1qbuyerpay0".to_string()),
+                    is_change: false, // Core leaves external payment return as false
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 2,
+                    value: 546,
+                    script_pubkey: buyer_tap_receive_spk.clone(),
+                    address: Some("bcrt1pbuyertap0".to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+            ],
+            rare_sats_burned: vec![],
+            rune_actions: None,
+            fee_rate_sat_vb: Some(2.0),
+            sat_flow_reliable: true,
+            assets_verified: true,
+            unconfirmed_delivery: None,
+        };
+
+        // Before marking wallet-owned return scripts, all 999,546 sats look external.
+        let (raw_spend, raw_recipients, _) = extract_analysis_spending_facts(&analysis, false);
+        assert_eq!(raw_spend, 999_546);
+        assert_eq!(raw_recipients.len(), 3);
+
+        // After marking wallet-owned return scripts, only the 100,000-sat seller output is external.
+        let owned: HashSet<String> = [buyer_pay_return_spk, buyer_tap_receive_spk]
+            .into_iter()
+            .collect();
+        mark_owned_scripts_as_change(&owned, &mut analysis);
+
+        let (spend, recipients, _) = extract_analysis_spending_facts(&analysis, false);
+        assert_eq!(spend, 100_000);
+        assert_eq!(recipients, vec!["bcrt1pseller".to_string()]);
+
+        let policy = SpendingPolicy {
+            max_sats_per_tx: Some(150_000),
+            allowed_recipients: Some(vec!["bcrt1pseller".to_string()]),
+            ..SpendingPolicy::default()
+        };
+        policy
+            .enforce(&SpendingCheckContext {
+                network: NetworkArg::Regtest,
+                is_broadcast: false,
+                spend_sats: Some(spend),
+                fee_sats: Some(analysis.fee_sats),
+                fee_rate_sat_vb: analysis.fee_rate_sat_vb,
+                recipients: &recipients,
+                touches_protected_assets: false,
+            })
+            .expect("external spend 100k <= 150k and only seller in recipients");
+
+        // Tighter limit still blocks the genuine 100,000-sat external spend.
+        let tight = SpendingPolicy {
+            max_sats_per_tx: Some(99_999),
+            ..SpendingPolicy::default()
+        };
+        let err = tight
+            .enforce(&SpendingCheckContext {
+                network: NetworkArg::Regtest,
+                is_broadcast: false,
+                spend_sats: Some(spend),
+                fee_sats: Some(analysis.fee_sats),
+                fee_rate_sat_vb: analysis.fee_rate_sat_vb,
+                recipients: &recipients,
+                touches_protected_assets: false,
+            })
+            .expect_err("100k external spend must exceed 99,999 limit");
+        assert_eq!(err.code(), "spending_policy_blocked");
+    }
+
+    #[test]
+    fn mark_wallet_owned_outputs_as_change_recognizes_dual_wallet_receive_addresses() {
+        use std::collections::HashMap;
+        use zinc_core::ordinals::shield::{OutputInfo, WarningLevel};
+        use zinc_core::{AddressScheme, WalletBuilder, ZincMnemonic};
+
+        let mnemonic = ZincMnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("mnemonic");
+        let wallet = WalletBuilder::from_mnemonic(bitcoin::Network::Regtest, &mnemonic)
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .expect("wallet");
+
+        let first_payment = wallet.peek_payment_address(0).expect("payment address 0");
+        let first_taproot = wallet.peek_taproot_address(0);
+        let last_payment = wallet.peek_payment_address(20).expect("payment address 20");
+        let seller_spk = "5120".to_string() + &"11".repeat(32);
+
+        let mut analysis = AnalysisResult {
+            wallet_bound: None,
+            warning_level: WarningLevel::Safe,
+            new_inscriptions: vec![],
+            inscriptions_burned: vec![],
+            inscription_destinations: HashMap::new(),
+            fee_sats: 500,
+            warnings: vec![],
+            findings: vec![],
+            inputs: vec![],
+            outputs: vec![
+                OutputInfo {
+                    vout: 0,
+                    value: 100_000,
+                    script_pubkey: seller_spk,
+                    address: Some("bcrt1pseller".to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 1,
+                    value: 899_000,
+                    script_pubkey: hex::encode(first_payment.script_pubkey().as_bytes()),
+                    address: Some(first_payment.to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 2,
+                    value: 546,
+                    script_pubkey: hex::encode(first_taproot.script_pubkey().as_bytes()),
+                    address: Some(first_taproot.to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 3,
+                    value: 1_000,
+                    script_pubkey: hex::encode(last_payment.script_pubkey().as_bytes()),
+                    address: Some(last_payment.to_string()),
+                    is_change: false,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+            ],
+            rare_sats_burned: vec![],
+            rune_actions: None,
+            fee_rate_sat_vb: Some(2.0),
+            sat_flow_reliable: true,
+            assets_verified: true,
+            unconfirmed_delivery: None,
+        };
+
+        mark_wallet_owned_outputs_as_change(&wallet, &mut analysis);
+        assert!(
+            !analysis.outputs[0].is_change,
+            "foreign seller stays external"
+        );
+        assert!(analysis.outputs[1].is_change, "payment[0] return is change");
+        assert!(
+            analysis.outputs[2].is_change,
+            "taproot[0] receive is change"
+        );
+        assert!(
+            analysis.outputs[3].is_change,
+            "payment[20] return is change"
+        );
+
+        let (spend, recipients, _) = extract_analysis_spending_facts(&analysis, false);
+        assert_eq!(spend, 100_000);
+        assert_eq!(recipients, vec!["bcrt1pseller".to_string()]);
+    }
+
+    #[test]
+    fn pure_wallet_internal_split_passes_allowed_recipients_while_op_return_only_still_blocks() {
+        use std::collections::HashMap;
+        use zinc_core::ordinals::shield::{OutputInfo, WarningLevel};
+
+        let wallet_spk = "0014".to_string() + &"bb".repeat(20);
+        let split_analysis = AnalysisResult {
+            wallet_bound: None,
+            warning_level: WarningLevel::Safe,
+            new_inscriptions: vec![],
+            inscriptions_burned: vec![],
+            inscription_destinations: HashMap::new(),
+            fee_sats: 500,
+            warnings: vec![],
+            findings: vec![],
+            inputs: vec![],
+            outputs: vec![
+                OutputInfo {
+                    vout: 0,
+                    value: 105_000,
+                    script_pubkey: wallet_spk.clone(),
+                    address: Some("bcrt1qwallet0".to_string()),
+                    is_change: true,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+                OutputInfo {
+                    vout: 1,
+                    value: 894_500,
+                    script_pubkey: wallet_spk,
+                    address: Some("bcrt1qwallet0".to_string()),
+                    is_change: true,
+                    inscriptions: vec![],
+                    runes: vec![],
+                    rare_sats: vec![],
+                    is_op_return: false,
+                    is_dust: false,
+                },
+            ],
+            rare_sats_burned: vec![],
+            rune_actions: None,
+            fee_rate_sat_vb: Some(2.0),
+            sat_flow_reliable: true,
+            assets_verified: true,
+            unconfirmed_delivery: None,
+        };
+
+        let policy = SpendingPolicy {
+            max_sats_per_tx: Some(200_000),
+            allowed_recipients: Some(vec!["bcrt1pseller".to_string()]),
+            ..SpendingPolicy::default()
+        };
+
+        let (spend, recipients, touches) = extract_analysis_spending_facts(&split_analysis, false);
+        assert_eq!(spend, 0);
+        assert!(
+            recipients.is_empty(),
+            "internal split has no external recipients"
+        );
+        let all_wallet_owned = is_pure_wallet_internal_tx(&split_analysis, spend, &recipients);
+        assert!(all_wallet_owned);
+        policy
+            .enforce_inner(
+                &SpendingCheckContext {
+                    network: NetworkArg::Regtest,
+                    is_broadcast: false,
+                    spend_sats: Some(spend),
+                    fee_sats: Some(split_analysis.fee_sats),
+                    fee_rate_sat_vb: split_analysis.fee_rate_sat_vb,
+                    recipients: &recipients,
+                    touches_protected_assets: touches,
+                },
+                all_wallet_owned,
+            )
+            .expect("pure wallet-internal split must pass allowed_recipients");
+
+        // OP_RETURN-only tx with no wallet outputs must still fail allowed_recipients!
+        let op_return_only = AnalysisResult {
+            outputs: vec![OutputInfo {
+                vout: 0,
+                value: 0,
+                script_pubkey: "6a".to_string(),
+                address: None,
+                is_change: false,
+                inscriptions: vec![],
+                runes: vec![],
+                rare_sats: vec![],
+                is_op_return: true,
+                is_dust: false,
+            }],
+            ..split_analysis
+        };
+        let (op_spend, op_recipients, op_touches) =
+            extract_analysis_spending_facts(&op_return_only, false);
+        let op_wallet_owned = is_pure_wallet_internal_tx(&op_return_only, op_spend, &op_recipients);
+        assert!(!op_wallet_owned);
+        let err = policy
+            .enforce_inner(
+                &SpendingCheckContext {
+                    network: NetworkArg::Regtest,
+                    is_broadcast: false,
+                    spend_sats: Some(op_spend),
+                    fee_sats: Some(op_return_only.fee_sats),
+                    fee_rate_sat_vb: op_return_only.fee_rate_sat_vb,
+                    recipients: &op_recipients,
+                    touches_protected_assets: op_touches,
+                },
+                op_wallet_owned,
+            )
+            .expect_err("OP_RETURN-only tx must still fail allowed_recipients");
+        assert_eq!(err.code(), "spending_policy_blocked");
     }
 }

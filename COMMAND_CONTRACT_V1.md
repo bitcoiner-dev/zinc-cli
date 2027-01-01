@@ -1,6 +1,6 @@
 # zinc-cli Command Contract v1
 
-Status: Implemented (`schema_version = "1.0"`, CLI v0.7.0)
+Status: Implemented (`schema_version = "1.0"`, CLI v0.7.1)
 Scope: Native CLI command contract for both human users and AI agents.
 
 This document defines the active `v1` command contract. For runtime machine-generated schemas from the compiled binary, run `zinc-cli --agent schema` (or `zinc-cli --agent schema "<command>"`).
@@ -156,7 +156,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 - `address taproot [--index N] [--new]`: `type` (`"taproot"`), `address`
 - `address payment [--index N] [--new]`: `type` (`"payment"`), `address`
 - `balance [--sync]` returns `total`, `cached`, `synced` and nullable `spendable`, `inscribed_sats`. Only live, verified reads report eligibility. `utxo list --spendable-only` always reconciles.
-- `utxo list [--limit N] [--spendable-only] [--sync]`: `utxos` (`UtxoItem[]`), `cached` (`bool`), `synced` (`bool`)
+- `utxo list [--limit N] [--spendable-only] [--sync]`: `utxos` (`UtxoItem[]`), `cached` (`bool`), `synced` (`bool`); live-sync reads (`--sync` / `--spendable-only`) persist updated BDK and sealed Ord caches under a brief advisory lock so subsequent runs avoid redundant rescans
 - `inscription list [--limit N]`: `inscriptions` (`Inscription[]`, newest-first)
 - `tx list [--limit N]`: `transactions` (`TxItem[]`, fetched via `ActivityPager`)
 
@@ -165,13 +165,13 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
   - Runs pre-flight `SpendingPolicy`, live Esplora + Ord reconciliation, post-build `SpendingPolicy` against exact fee/outputs.
   - Success: `psbt`, `psbt_sha256`, `dry_run`
 - `psbt analyze (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--offline]`
-  - Live Esplora + Ord reconciliation by default; `--offline` skips network sync.
+  - Live Esplora + Ord reconciliation by default (persisting updated sync caches and auto-fetching missing `non_witness_utxo` prevouts from Esplora with txid and `witness_utxo` verification); `--offline` skips network sync.
   - Success: `analysis`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `policy`
 - `psbt sign (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--sign-inputs 0,1] [--sighash N] [--finalize] [--out-file <path>] [--dry-run]`
-  - Seed profile required; runs live reconciliation, `SpendingPolicy`, and Ordinal/Rune Shield policy check before signing. Remains strictly `ALL/DEFAULT` on wallet-signed inputs.
+  - Seed profile required; runs live reconciliation, verified Esplora prevout auto-fetch, `SpendingPolicy` (excluding wallet-owned return/change outputs from external spend and recipient checks), and Ordinal/Rune Shield policy check before signing. Remains strictly `ALL/DEFAULT` on wallet-signed inputs.
   - Success: `psbt`, `psbt_sha256`, `dry_run`, `safe_to_send`, `inscription_risk`, `policy_reasons`, `analysis`
 - `psbt sign-batch (--batch <json> | --batch-file <path> | --batch-stdin) [--out-file <path>] [--dry-run]`
-  - Seed profile required; signs 1–16 PSBTs atomically under one unlock and one live reconciliation via `preflight_psbt_batch_plan` + `sign_psbt_batch`, enforcing `SpendingPolicy` and Shield checks on every entry before signing any entry.
+  - Seed profile required; signs 1–16 PSBTs atomically under one unlock and one live reconciliation via `preflight_psbt_batch_plan` + `sign_psbt_batch`. Resolves missing prevouts from deterministic earlier batch parents first (supporting split + purchase batches) then Esplora, runs `zinc-core`'s authenticated generic PSBT review for entries with foreign inputs or Rune mints, and enforces `SpendingPolicy` and Shield checks on every entry before signing any entry.
   - Success: `entries` (`[{ id, psbt, psbt_sha256, safe_to_send, inscription_risk, policy_reasons }]`), `dry_run`, `request_sha256`
 - `psbt broadcast (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--dry-run]`
   - Seed profile required; runs live reconciliation, `SpendingPolicy` (`is_broadcast = true`), and Ordinal/Rune Shield check before broadcast. `--dry-run` returns deterministic extracted `txid` without broadcasting.
@@ -179,7 +179,7 @@ The process exit code always matches `error.exit_code` (in both `--agent` JSON a
 
 ### 7.4b `sale`
 - `sale review (--psbt <b64> | --psbt-file <path> | --psbt-stdin) [--sighash 131|129]`
-  - Read-only (no profile lock, never signs). Runs `zinc-core`'s verified `SignatureAuthorization` capture/resolve/apply pipeline plus Taproot lockbox safety inspection (wallet-owned `tap_internal_key` + complete script-tree disclosure).
+  - Read-only (never signs; persists updated sync caches under a brief advisory lock). Auto-fills missing `tap_internal_key` on wallet-owned key-path P2TR inputs (indices `0..=20`; never on script-path lockboxes) and runs `zinc-core`'s verified `SignatureAuthorization` capture/resolve/apply pipeline plus Taproot lockbox safety inspection (wallet-owned `tap_internal_key` + complete script-tree disclosure).
   - Success: `psbt`, `psbt_sha256`, `dry_run` (`true`), `sighash`, `carrier_value_sats`, `committed_owned_payment_sats`, `minimum_proceeds_sats`, `payment_exclusivity`, `future_fee_verified`, `asset_destination_verified`, `authorized_inputs`, `lockbox`, `review_id`, `request_sha256`, `analysis`
 - `sale authorize (--psbt <b64> | --psbt-file <path> | --psbt-stdin) --min-proceeds-sats <u64> [--dispose-rune <block:tx>=<raw_u128>]... [--dispose-inscription <id>]... [--ack-carrier-disposal] [--sighash 131|129] [--out-file <path>] [--dry-run]`
   - Seed profile required. Enforces `SpendingPolicy.enforce_sale_authorization`, exact disposed-asset manifest matching (`sale_asset_mismatch`), minimum proceeds floor (`sale_proceeds_below_minimum`), Taproot lockbox safety (`sale_lockbox_unsafe`), and `--ack-carrier-disposal` (`sale_ack_required`) before returning a 65-byte partial-sighash Taproot key-path (`tap_key_sig`) or script-path (`tap_script_sig`) signature.
@@ -237,7 +237,7 @@ See [the 0.7 transfer contract](./AGENT_TRANSFERS.md) for request fields, receip
 
 1. Agents should always run with `--agent` (keeping `--policy-mode strict` enabled by default).
 2. In `--policy-mode strict`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, and `rune send` fail closed with `error.type = "policy"`, `error.code = "policy_blocked"` (exit `14`) whenever `AnalysisResult` reports `Warn`/`Danger`, burned inscriptions/rare sats, Rune burn/cenotaph, or unverified indexer state (with foreign unselected `0x83` inputs tolerated in marketplace purchase PSBTs without relaxing wallet-input checks).
-3. `SpendingPolicy` (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix) is enforced on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`, and can **never** be bypassed with `--policy-mode warn` (`error.code = "spending_policy_blocked"`, exit `14`).
+3. `SpendingPolicy` (`<data_dir>/policy.json` merged strictest-wins with root-owned `/etc/zinc-cli/policy.json` on Unix) is enforced on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`, excludes wallet-owned return/change outputs from external `max_sats_per_tx` totals and `allowed_recipients` checks, and can **never** be bypassed with `--policy-mode warn` (`error.code = "spending_policy_blocked"`, exit `14`).
 4. Partial-sighash listings (`0x83` / `0x81`) are accepted ONLY through `sale authorize` after `zinc-core` `SignatureAuthorization` verification, exact disposed-asset manifest matching, minimum proceeds floor checks, Taproot lockbox safety checks (wallet-owned `tap_internal_key` + full script-tree disclosure), and `--ack-carrier-disposal`.
 5. User-writable `<data_dir>/policy.json` is an LLM-mistake guardrail; an adversarial enforcement boundary requires a root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.
 6. Structured `stderr` logs (`--log-json`) emit JSON lines with `event` (`command_start|command_finish|command_error`), `correlation_id`, `command`, `ts_unix_ms`, and outcome fields without affecting `stdout`.

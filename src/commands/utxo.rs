@@ -28,6 +28,9 @@ pub async fn run(cli: &Cli, args: &UtxoArgs) -> Result<CommandOutput, AppError> 
                     cli.network_retries,
                 )
                 .await?;
+                if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+                    let _ = crate::persist_wallet_session(&mut session);
+                }
                 ensure_verified(&session.wallet)?;
             }
 

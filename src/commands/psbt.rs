@@ -1,14 +1,24 @@
 use crate::cli::{Cli, PolicyMode, PsbtAction, PsbtArgs};
 use crate::error::AppError;
+use crate::lock::ProfileLock;
 use crate::output::CommandOutput;
-use crate::policy::{enforce_policy_for_analysis, load_effective_policy, SpendingCheckContext};
+use crate::policy::{
+    enforce_policy_for_analysis, load_effective_policy, mark_wallet_owned_outputs_as_change,
+    SpendingCheckContext,
+};
 use crate::utils::{maybe_write_text, parse_indices, resolve_psbt_source, sha256_hex};
-use crate::wallet_service::{map_wallet_error, map_zinc_error, sync_and_reconcile_live};
+use crate::wallet_service::{
+    enrich_psbt_missing_prevouts, enrich_psbt_missing_prevouts_with_batch_parents,
+    map_wallet_error, map_zinc_error, ord_client_for_url, sync_and_reconcile_live,
+};
 use crate::{load_wallet_session, persist_wallet_session, service_config};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use bitcoin::psbt::Psbt;
+use bitcoin::{Transaction, Txid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 use zinc_core::ordinals::shield::{AnalysisResult, WarningLevel};
@@ -105,8 +115,27 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
 
             // Post-build spending guardrail check against exact fee_sats and Shield outputs.
             if loaded_policy.effective.has_any_constraint() {
-                let (_, typed_analysis, _) =
+                let (_, mut typed_analysis, _) =
                     analyze_psbt_with_typed_policy(&session.wallet, &psbt)?;
+                mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
+                // Keep the explicit --to output charged even if sending to a wallet-owned address.
+                if let Ok(unchecked) =
+                    to.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                {
+                    if let Ok(checked) = unchecked.require_network(session.wallet.network()) {
+                        let to_spk_hex = hex::encode(checked.script_pubkey().as_bytes());
+                        let mut charged = false;
+                        for out in &mut typed_analysis.outputs {
+                            if !charged
+                                && out.script_pubkey == to_spk_hex
+                                && out.value == *amount_sats
+                            {
+                                out.is_change = false;
+                                charged = true;
+                            }
+                        }
+                    }
+                }
                 enforce_policy_for_analysis(
                     &svc,
                     session.profile.network,
@@ -140,15 +169,28 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
         } => {
             let source = resolve_psbt_source(psbt.as_deref(), psbt_file.as_deref(), *psbt_stdin)?;
             let mut session = load_wallet_session(cli)?;
-            if !*offline {
+            let effective_source = if *offline {
+                source
+            } else {
                 sync_and_reconcile_live(
                     &mut session,
                     cli.network_timeout_secs,
                     cli.network_retries,
                 )
                 .await?;
-            }
-            let (parsed, policy) = analyze_psbt_with_policy(&session.wallet, &source)?;
+                if let Ok(_lock) = ProfileLock::acquire(&session.profile_path) {
+                    let _ = persist_wallet_session(&mut session);
+                }
+                enrich_psbt_missing_prevouts(
+                    &source,
+                    &session.wallet,
+                    &session.runtime_esplora_url,
+                    cli.network_timeout_secs,
+                    cli.network_retries,
+                )
+                .await?
+            };
+            let (parsed, policy) = analyze_psbt_with_policy(&session.wallet, &effective_source)?;
             Ok(CommandOutput::PsbtAnalyze {
                 analysis: parsed,
                 safe_to_send: policy.safe_to_send,
@@ -177,17 +219,27 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
                 .await?;
 
+            let source = enrich_psbt_missing_prevouts(
+                &source,
+                &session.wallet,
+                &session.runtime_esplora_url,
+                cli.network_timeout_secs,
+                cli.network_retries,
+            )
+            .await?;
+
             let sign_input_indices = parse_indices(sign_inputs.as_deref())?;
             let selected_scope = if sign_input_indices.is_empty() {
                 None
             } else {
                 Some(sign_input_indices.as_slice())
             };
-            let (analysis, typed_analysis, policy) = analyze_psbt_with_typed_policy_for_inputs(
+            let (analysis, mut typed_analysis, policy) = analyze_psbt_with_typed_policy_for_inputs(
                 &session.wallet,
                 &source,
                 selected_scope,
             )?;
+            mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
             // Enforce SpendingPolicy unconditionally BEFORE signing (never bypassed by --policy-mode warn).
             enforce_policy_for_analysis(
                 &service_config(cli),
@@ -262,6 +314,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             let svc = service_config(cli);
             let mut batch_entries = Vec::with_capacity(entries.len());
             let mut policy_by_id = Vec::with_capacity(entries.len());
+            let mut batch_parent_txs: HashMap<Txid, Transaction> = HashMap::new();
+
+            let ord_client = ord_client_for_url(&session.runtime_ord_url);
+            let esplora_url = session.runtime_esplora_url.clone();
+            let timeout_secs = cli.network_timeout_secs.max(1);
 
             for item in &entries {
                 if !dry_run {
@@ -279,22 +336,28 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                         item.id
                     )));
                 }
-                let scope = item.sign_inputs.as_deref().filter(|v| !v.is_empty());
-                let (_, typed_analysis, policy) =
-                    analyze_psbt_with_typed_policy_for_inputs(&session.wallet, &item.psbt, scope)?;
-                enforce_policy_for_analysis(
-                    &svc,
-                    session.profile.network,
-                    &typed_analysis,
-                    false,
-                    None,
-                    false,
-                )?;
-                enforce_policy_mode(cli, &policy)?;
-                policy_by_id.push((item.id.clone(), item.psbt.clone(), policy));
-                batch_entries.push(PsbtSigningEntryV1 {
+
+                // Auto-fetch missing prevouts (from earlier batch entries first, then Esplora)
+                // BEFORE generic review capture and batch preflight so Core sees identical PSBTs.
+                let enriched_psbt = enrich_psbt_missing_prevouts_with_batch_parents(
+                    &item.psbt,
+                    &session.wallet,
+                    &esplora_url,
+                    cli.network_timeout_secs,
+                    cli.network_retries,
+                    &batch_parent_txs,
+                )
+                .await?;
+
+                if let Some(parent_tx) =
+                    deterministic_batch_parent_tx(&enriched_psbt, &session.wallet)
+                {
+                    batch_parent_txs.insert(parent_tx.compute_txid(), parent_tx);
+                }
+
+                let entry = PsbtSigningEntryV1 {
                     id: item.id.clone(),
-                    psbt: item.psbt.trim().to_string(),
+                    psbt: enriched_psbt.trim().to_string(),
                     encoding: "base64".to_string(),
                     options: SignOptions {
                         sign_inputs: item.sign_inputs.clone(),
@@ -307,7 +370,69 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     purchase: None,
                     sale: None,
                     parent_evidence: None,
-                });
+                };
+
+                let scope = item.sign_inputs.as_deref().filter(|v| !v.is_empty());
+
+                // Run zinc-core's authenticated generic PSBT review for entries with foreign
+                // inputs or rune mints so `preflight_psbt_batch_plan` has verified foreign
+                // Rune/inscription/rare-sat proofs instead of failing with `generic.review_required`.
+                let (mut typed_analysis, policy) = match session
+                    .wallet
+                    .capture_generic_psbt_review(&entry)
+                {
+                    Ok(capture) => {
+                        let resolved = tokio::time::timeout(
+                            Duration::from_secs(timeout_secs),
+                            capture.resolve(&ord_client, &esplora_url),
+                        )
+                        .await
+                        .map_err(|_| {
+                            AppError::Network(format!(
+                                "generic psbt review for batch entry '{}' timed out after {timeout_secs}s",
+                                entry.id
+                            ))
+                        })?
+                        .map_err(map_wallet_error)?;
+
+                        let review = session
+                            .wallet
+                            .apply_generic_psbt_review(resolved)
+                            .map_err(map_wallet_error)?;
+
+                        let mut analysis = review.analysis;
+                        for &owned_idx in &review.owned_output_indices {
+                            if let Some(out) = analysis.outputs.get_mut(owned_idx) {
+                                out.is_change = true;
+                            }
+                        }
+                        let policy = derive_psbt_policy_for_inputs(&analysis, scope);
+                        (analysis, policy)
+                    }
+                    Err(ref err) if err == "generic.not_required" => {
+                        let (_, typed_analysis, policy) =
+                            analyze_psbt_with_typed_policy_for_inputs(
+                                &session.wallet,
+                                &entry.psbt,
+                                scope,
+                            )?;
+                        (typed_analysis, policy)
+                    }
+                    Err(err) => return Err(map_wallet_error(err)),
+                };
+
+                mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
+                enforce_policy_for_analysis(
+                    &svc,
+                    session.profile.network,
+                    &typed_analysis,
+                    false,
+                    None,
+                    false,
+                )?;
+                enforce_policy_mode(cli, &policy)?;
+                policy_by_id.push((entry.id.clone(), entry.psbt.clone(), policy));
+                batch_entries.push(entry);
             }
 
             let mut batch_req = PsbtBatchRequestV1 {
@@ -396,8 +521,9 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
                 .await?;
 
-            let (analysis, typed_analysis, policy) =
+            let (analysis, mut typed_analysis, policy) =
                 analyze_psbt_with_typed_policy(&session.wallet, &source)?;
+            mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
             // Enforce SpendingPolicy unconditionally BEFORE broadcasting (never bypassed by --policy-mode warn).
             enforce_policy_for_analysis(
                 &service_config(cli),
@@ -539,12 +665,59 @@ fn extract_psbt_txid(psbt_base64: &str) -> Result<String, AppError> {
     let bytes = B64
         .decode(psbt_base64.trim())
         .map_err(|e| AppError::Invalid(format!("Invalid base64: {e}")))?;
-    let psbt = bitcoin::psbt::Psbt::deserialize(&bytes)
-        .map_err(|e| AppError::Invalid(format!("Invalid PSBT: {e}")))?;
+    let psbt =
+        Psbt::deserialize(&bytes).map_err(|e| AppError::Invalid(format!("Invalid PSBT: {e}")))?;
     let tx = psbt
         .extract_tx()
         .map_err(|e| AppError::Invalid(format!("Failed to extract finalized tx: {e}")))?;
     Ok(tx.compute_txid().to_string())
+}
+
+/// Derive the deterministic post-signing transaction (for matching `txid`) of an earlier
+/// SegWit/Taproot or nested-SegWit batch entry so a later entry in the same `psbt sign-batch`
+/// (e.g. a purchase spending an unconfirmed split output) can resolve its parent prevout locally.
+fn deterministic_batch_parent_tx(psbt_base64: &str, wallet: &ZincWallet) -> Option<Transaction> {
+    let bytes = B64.decode(psbt_base64.trim()).ok()?;
+    let psbt = Psbt::deserialize(&bytes).ok()?;
+    let mut tx = psbt.unsigned_tx.clone();
+    let network = wallet.network();
+    let utxo_scripts: HashMap<bitcoin::OutPoint, bitcoin::ScriptBuf> = wallet
+        .list_utxos()
+        .into_iter()
+        .filter_map(|u| {
+            let txid = u.txid.parse::<Txid>().ok()?;
+            let addr = u
+                .address?
+                .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                .ok()?
+                .require_network(network)
+                .ok()?;
+            Some((bitcoin::OutPoint::new(txid, u.vout), addr.script_pubkey()))
+        })
+        .collect();
+
+    for (index, txin) in tx.input.iter_mut().enumerate() {
+        if !txin.script_sig.is_empty() {
+            return None;
+        }
+        let spk = psbt
+            .spend_utxo(index)
+            .ok()
+            .map(|o| o.script_pubkey.clone())
+            .or_else(|| utxo_scripts.get(&txin.previous_output).cloned())?;
+        if spk.is_witness_program() {
+            continue;
+        }
+        let redeem = psbt.inputs[index].redeem_script.as_ref()?;
+        if !redeem.is_p2wpkh() || bitcoin::ScriptBuf::new_p2sh(&redeem.script_hash()) != spk {
+            return None;
+        }
+        let push = bitcoin::script::PushBytesBuf::try_from(redeem.as_bytes().to_vec()).ok()?;
+        txin.script_sig = bitcoin::script::Builder::new()
+            .push_slice(push)
+            .into_script();
+    }
+    Some(tx)
 }
 
 pub(crate) struct PsbtPolicyDecision {
@@ -970,5 +1143,656 @@ mod tests {
         let p_owned = derive_psbt_policy_for_inputs(&owned_analysis, Some(&[1]));
         assert!(!p_owned.safe_to_send);
         assert!(strict_mode_should_block(&p_owned));
+    }
+
+    #[test]
+    fn wallet_bounded_unverified_foreign_review_still_blocks_strict_mode() {
+        let mut analysis = clean_analysis();
+        analysis.assets_verified = false;
+        analysis.sat_flow_reliable = false;
+        analysis.warning_level = WarningLevel::Warn;
+        analysis.findings.push(ReviewFindingV1 {
+            code: FindingCode::ForeignInputsUnverified,
+            severity: WarningLevel::Warn,
+            input_index: None,
+        });
+
+        let policy = derive_psbt_policy_for_inputs(&analysis, Some(&[1]));
+        assert!(!policy.safe_to_send);
+        assert_eq!(policy.inscription_risk, "medium");
+        assert!(strict_mode_should_block(&policy));
+    }
+
+    #[test]
+    fn deterministic_batch_parent_tx_resolves_segwit_split_psbt() {
+        use super::deterministic_batch_parent_tx;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use bitcoin::hashes::Hash;
+        use bitcoin::psbt::Psbt;
+        use bitcoin::{Amount, OutPoint, Transaction, TxIn, TxOut, Txid};
+        use zinc_core::{AddressScheme, WalletBuilder, ZincMnemonic};
+
+        let mnemonic = ZincMnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("mnemonic");
+        let wallet = WalletBuilder::from_mnemonic(bitcoin::Network::Regtest, &mnemonic)
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .expect("wallet");
+
+        let pay_spk = wallet
+            .peek_payment_address(0)
+            .expect("pay0")
+            .script_pubkey();
+        let split_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x12; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: pay_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(49_500),
+                    script_pubkey: pay_spk.clone(),
+                },
+            ],
+        };
+        let expected_txid = split_tx.compute_txid();
+        let mut psbt = Psbt::from_unsigned_tx(split_tx).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: pay_spk,
+        });
+        let psbt_b64 = B64.encode(psbt.serialize());
+
+        let resolved = deterministic_batch_parent_tx(&psbt_b64, &wallet)
+            .expect("native segwit split tx has deterministic txid");
+        assert_eq!(resolved.compute_txid(), expected_txid);
+    }
+
+    #[tokio::test]
+    async fn sign_batch_split_plus_foreign_purchase_resolves_prevouts_generic_review_and_policy() {
+        use super::{
+            derive_psbt_policy_for_inputs, deterministic_batch_parent_tx, strict_mode_should_block,
+        };
+        use crate::policy::{extract_analysis_spending_facts, mark_wallet_owned_outputs_as_change};
+        use crate::wallet_service::{
+            enrich_psbt_missing_prevouts_with_batch_parents, ord_client_for_url,
+        };
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use bitcoin::hashes::{sha256, Hash};
+        use bitcoin::psbt::{Psbt, PsbtSighashType};
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+        use httpmock::prelude::*;
+        use serde_json::json;
+        use std::collections::HashMap;
+        use zinc_core::psbt_batch::{PsbtBatchRequestV1, PsbtSigningEntryV1};
+        use zinc_core::{AddressScheme, SignOptions, WalletBuilder, ZincMnemonic};
+
+        let mnemonic = ZincMnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("mnemonic");
+        let mut wallet = WalletBuilder::from_mnemonic(bitcoin::Network::Regtest, &mnemonic)
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .expect("wallet");
+
+        let pay_addr = wallet.peek_payment_address(0).expect("pay0");
+        let tap_addr = wallet.peek_taproot_address(0);
+        let pay_spk = pay_addr.script_pubkey();
+        let tap_spk = tap_addr.script_pubkey();
+
+        let seller_xonly = bitcoin::XOnlyPublicKey::from_slice(&[0x02; 32]).unwrap();
+        let seller_spk = ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(seller_xonly),
+        );
+        let seller_addr =
+            bitcoin::Address::from_script(&seller_spk, bitcoin::Network::Regtest).unwrap();
+
+        let funding_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000_000),
+                script_pubkey: pay_spk.clone(),
+            }],
+        };
+        let funding_txid = funding_tx.compute_txid();
+
+        let seller_parent_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x22; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(546),
+                script_pubkey: seller_spk.clone(),
+            }],
+        };
+        let seller_txid = seller_parent_tx.compute_txid();
+
+        let genesis_hash = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
+        let block_height: u32 = 1;
+        let block_hash = "0000000000000000000000000000000000000000000000000000000000000001";
+        let block_time: u64 = 1_700_000_200;
+
+        let esplora = MockServer::start();
+        let ord = MockServer::start();
+
+        let pay_sh = sha256::Hash::hash(pay_spk.as_bytes()).to_string();
+        let funding_tx_json = json!({
+            "txid": funding_txid.to_string(),
+            "version": 2,
+            "locktime": 0,
+            "vin": [{
+                "txid": funding_tx.input[0].previous_output.txid.to_string(),
+                "vout": 0,
+                "prevout": {
+                    "scriptpubkey": "00140000000000000000000000000000000000000000",
+                    "scriptpubkey_asm": "",
+                    "scriptpubkey_type": "v0_p2wpkh",
+                    "value": 1_000_500
+                },
+                "scriptsig": "",
+                "scriptsig_asm": "",
+                "witness": [],
+                "is_coinbase": false,
+                "sequence": funding_tx.input[0].sequence.to_consensus_u32()
+            }],
+            "vout": [{
+                "scriptpubkey": hex::encode(pay_spk.as_bytes()),
+                "scriptpubkey_asm": "",
+                "scriptpubkey_type": "v0_p2wpkh",
+                "value": 1_000_000
+            }],
+            "size": bitcoin::consensus::serialize(&funding_tx).len(),
+            "weight": funding_tx.weight().to_wu(),
+            "fee": 500,
+            "status": {
+                "confirmed": true,
+                "block_height": block_height,
+                "block_hash": block_hash,
+                "block_time": block_time
+            }
+        });
+
+        esplora.mock(|when, then| {
+            when.method(GET).path("/blocks/tip/hash");
+            then.status(200).body(block_hash);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path("/blocks/tip/height");
+            then.status(200).body(block_height.to_string());
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path("/block-height/0");
+            then.status(200).body(genesis_hash);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/block-height/{block_height}"));
+            then.status(200).body(block_hash);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/block/{block_hash}/status"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(format!(
+                    r#"{{"in_best_chain":true,"height":{block_height},"next_best":null}}"#
+                ));
+        });
+        let blocks_body = json!([{
+            "id": block_hash,
+            "height": block_height,
+            "version": 1,
+            "timestamp": block_time,
+            "tx_count": 2,
+            "size": 200,
+            "weight": 800,
+            "merkle_root": "0000000000000000000000000000000000000000000000000000000000000000",
+            "previousblockhash": genesis_hash,
+            "mediantime": block_time,
+            "nonce": 0,
+            "bits": 0,
+            "difficulty": 1
+        }])
+        .to_string();
+        let blocks_body_clone = blocks_body.clone();
+        esplora.mock(|when, then| {
+            when.method(GET).path("/blocks");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(blocks_body);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/blocks/{block_height}"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(blocks_body_clone);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/scripthash/{pay_sh}/utxo"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!([{
+                        "txid": funding_txid.to_string(),
+                        "vout": 0,
+                        "status": {
+                            "confirmed": true,
+                            "block_height": block_height,
+                            "block_hash": block_hash,
+                            "block_time": block_time
+                        },
+                        "value": 1_000_000
+                    }])
+                    .to_string(),
+                );
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/scripthash/{pay_sh}/txs/mempool"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body("[]");
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path(format!("/scripthash/{pay_sh}/txs/chain"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(json!([funding_tx_json]).to_string());
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/scripthash/{pay_sh}"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"chain_stats":{"tx_count":1,"funded_txo_count":1,"funded_txo_sum":1000000,"spent_txo_count":0,"spent_txo_sum":0},"mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}}"#);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path_matches(httpmock::Regex::new(r"^/scripthash/[^/]+/utxo$").unwrap());
+            then.status(200)
+                .header("content-type", "application/json")
+                .body("[]");
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path_matches(httpmock::Regex::new(r"^/scripthash/[^/]+/txs").unwrap());
+            then.status(200)
+                .header("content-type", "application/json")
+                .body("[]");
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path_matches(httpmock::Regex::new(r"^/scripthash/[^/]+$").unwrap());
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"chain_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0},"mempool_stats":{"tx_count":0,"funded_txo_count":0,"funded_txo_sum":0,"spent_txo_count":0,"spent_txo_sum":0}}"#);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/tx/{funding_txid}"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(funding_tx_json.to_string());
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/tx/{funding_txid}/raw"));
+            then.status(200)
+                .body(bitcoin::consensus::serialize(&funding_tx));
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/tx/{funding_txid}/status"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "confirmed": true,
+                        "block_height": block_height,
+                        "block_hash": block_hash,
+                        "block_time": block_time
+                    })
+                    .to_string(),
+                );
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/tx/{seller_txid}/raw"));
+            then.status(200)
+                .body(bitcoin::consensus::serialize(&seller_parent_tx));
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path(format!("/tx/{seller_txid}/status"));
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "confirmed": true,
+                        "block_height": block_height,
+                        "block_hash": block_hash,
+                        "block_time": block_time
+                    })
+                    .to_string(),
+                );
+        });
+        esplora.mock(|when, then| {
+            when.method(GET)
+                .path_matches(httpmock::Regex::new(r"^/tx/[^/]+/outspend/\d+$").unwrap());
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"spent":false}"#);
+        });
+        esplora.mock(|when, then| {
+            when.method(GET).path("/txs/outspends");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"[[{"spent":false}]]"#);
+        });
+
+        ord.mock(|when, then| {
+            when.method(GET).path("/blockheight");
+            then.status(200).body(block_height.to_string());
+        });
+        ord.mock(|when, then| {
+            when.method(GET).path(format!("/blockhash/{block_height}"));
+            then.status(200).body(block_hash);
+        });
+        let funding_outpoint_str = format!("{funding_txid}:0");
+        let seller_outpoint_str = format!("{seller_txid}:0");
+        let pay_addr_str = pay_addr.to_string();
+        let seller_addr_str = seller_addr.to_string();
+        ord.mock(|when, then| {
+            when.method(POST)
+                .path("/outputs")
+                .body_contains(&funding_outpoint_str);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!([{
+                        "indexed": true,
+                        "address": pay_addr_str,
+                        "outpoint": funding_outpoint_str,
+                        "transaction": funding_txid.to_string(),
+                        "value": 1_000_000,
+                        "sat_ranges": [[5_000_000_001u64, 5_001_000_001u64]],
+                        "inscriptions": [],
+                        "spent": false,
+                        "runes": {}
+                    }])
+                    .to_string(),
+                );
+        });
+        ord.mock(|when, then| {
+            when.method(POST)
+                .path("/outputs")
+                .body_contains(&seller_outpoint_str);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!([{
+                        "indexed": true,
+                        "address": seller_addr_str,
+                        "outpoint": seller_outpoint_str,
+                        "transaction": seller_txid.to_string(),
+                        "value": 546,
+                        "sat_ranges": [[6_000_000_001u64, 6_000_000_547u64]],
+                        "inscriptions": [],
+                        "spent": false,
+                        "runes": {
+                            "TESTRUNE": {
+                                "amount": 1000,
+                                "divisibility": 0,
+                                "symbol": "R"
+                            }
+                        }
+                    }])
+                    .to_string(),
+                );
+        });
+        ord.mock(|when, then| {
+            when.method(GET).path("/rune/TESTRUNE");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "id": "840000:1",
+                        "entry": {
+                            "spaced_rune": "TESTRUNE",
+                            "divisibility": 0,
+                            "symbol": "R"
+                        }
+                    })
+                    .to_string(),
+                );
+        });
+
+        // Live sync + Ord reconciliation
+        let esplora_url = esplora.base_url();
+        let ord_url = ord.base_url();
+        wallet.sync(&esplora_url).await.expect("wallet sync");
+        let ord_client = ord_client_for_url(&ord_url);
+        let holdings = ord_client
+            .reconcile_chain_holdings(wallet.ord_chain_context())
+            .await
+            .expect("ord reconcile");
+        wallet
+            .apply_reconciled_ord_holdings(holdings)
+            .expect("apply ord holdings");
+
+        // Entry 0 (Satflow split): splits 1,000,000-sat coin into 105,000 + 894,500 on payment[0]
+        let split_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(funding_txid, 0),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(105_000),
+                    script_pubkey: pay_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(894_500),
+                    script_pubkey: pay_spk.clone(),
+                },
+            ],
+        };
+        let split_txid = split_tx.compute_txid();
+        let mut split_psbt = Psbt::from_unsigned_tx(split_tx.clone()).unwrap();
+        split_psbt.inputs[0].witness_utxo = Some(funding_tx.output[0].clone());
+        let split_b64 = B64.encode(split_psbt.serialize());
+
+        // Entry 1 (Satflow purchase): foreign seller 0x83 input (NO non_witness_utxo!) +
+        // unconfirmed split output (NO non_witness_utxo!) -> 100k seller + Runestone -> buyer taproot + 4k return
+        let runestone_spk = bitcoin::blockdata::script::Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_13)
+            .push_slice([22u8, 2u8]) // pointer -> output 2 (buyer taproot)
+            .into_script();
+        let purchase_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(seller_txid, 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(split_txid, 0),
+                    ..Default::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: seller_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(0),
+                    script_pubkey: runestone_spk,
+                },
+                TxOut {
+                    value: Amount::from_sat(546),
+                    script_pubkey: tap_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(4_000),
+                    script_pubkey: pay_spk.clone(),
+                },
+            ],
+        };
+        let mut purchase_psbt = Psbt::from_unsigned_tx(purchase_tx).unwrap();
+        let foreign_sig = bitcoin::taproot::Signature {
+            signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&[0x55; 64]).unwrap(),
+            sighash_type: bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+        };
+        purchase_psbt.inputs[0].witness_utxo = Some(seller_parent_tx.output[0].clone());
+        purchase_psbt.inputs[0].sighash_type = Some(PsbtSighashType::from_u32(0x83));
+        purchase_psbt.inputs[0].tap_key_sig = Some(foreign_sig);
+        purchase_psbt.inputs[1].witness_utxo = Some(split_tx.output[0].clone());
+        let purchase_b64 = B64.encode(purchase_psbt.serialize());
+
+        // Execute our exact SignBatch enrichment + generic review + policy + preflight + sign pipeline!
+        let mut batch_parents: HashMap<Txid, Transaction> = HashMap::new();
+        let enriched_split = enrich_psbt_missing_prevouts_with_batch_parents(
+            &split_b64,
+            &wallet,
+            &esplora_url,
+            10,
+            0,
+            &batch_parents,
+        )
+        .await
+        .expect("enrich split");
+        if let Some(parent_tx) = deterministic_batch_parent_tx(&enriched_split, &wallet) {
+            batch_parents.insert(parent_tx.compute_txid(), parent_tx);
+        }
+
+        let enriched_purchase = enrich_psbt_missing_prevouts_with_batch_parents(
+            &purchase_b64,
+            &wallet,
+            &esplora_url,
+            10,
+            0,
+            &batch_parents,
+        )
+        .await
+        .expect("enrich purchase from batch parent + Esplora");
+
+        let entry_split = PsbtSigningEntryV1 {
+            id: "split".to_string(),
+            psbt: enriched_split,
+            encoding: "base64".to_string(),
+            options: SignOptions {
+                sign_inputs: Some(vec![0]),
+                signing_addresses: None,
+                sighash: None,
+                finalize: true,
+            },
+            operations: None,
+            caption: None,
+            purchase: None,
+            sale: None,
+            parent_evidence: None,
+        };
+        let entry_purchase = PsbtSigningEntryV1 {
+            id: "purchase".to_string(),
+            psbt: enriched_purchase,
+            encoding: "base64".to_string(),
+            options: SignOptions {
+                sign_inputs: Some(vec![1]),
+                signing_addresses: None,
+                sighash: None,
+                finalize: false,
+            },
+            operations: None,
+            caption: None,
+            purchase: None,
+            sale: None,
+            parent_evidence: None,
+        };
+
+        // Entry 0 (wallet-only) -> generic.not_required
+        assert_eq!(
+            wallet
+                .capture_generic_psbt_review(&entry_split)
+                .err()
+                .as_deref(),
+            Some("generic.not_required")
+        );
+
+        // Entry 1 (foreign input) -> capture + resolve + apply_generic_psbt_review
+        let capture = wallet
+            .capture_generic_psbt_review(&entry_purchase)
+            .expect("capture generic review for purchase");
+        let resolved = capture
+            .resolve(&ord_client, &esplora_url)
+            .await
+            .expect("resolve generic review");
+        let review = wallet
+            .apply_generic_psbt_review(resolved)
+            .expect("apply generic review");
+        assert_eq!(review.evidence_status, "verified");
+
+        let mut purchase_analysis = review.analysis;
+        for &owned_idx in &review.owned_output_indices {
+            if let Some(out) = purchase_analysis.outputs.get_mut(owned_idx) {
+                out.is_change = true;
+            }
+        }
+        mark_wallet_owned_outputs_as_change(&wallet, &mut purchase_analysis);
+
+        let policy = derive_psbt_policy_for_inputs(&purchase_analysis, Some(&[1]));
+        assert!(
+            policy.safe_to_send,
+            "verified foreign purchase with 0x83 must be safe_to_send; reasons={:?}",
+            policy.policy_reasons
+        );
+        assert!(!strict_mode_should_block(&policy));
+
+        // Verify external spend counts ONLY the 100k seller payout (NOT buyer's 4k return or 546 taproot)
+        let (spend, recipients, _) = extract_analysis_spending_facts(&purchase_analysis, false);
+        assert_eq!(spend, 100_000);
+        assert_eq!(recipients, vec![seller_addr.to_string()]);
+
+        // Preflight + atomic batch sign succeed with zero errors!
+        let mut batch_req = PsbtBatchRequestV1 {
+            version: 1,
+            entries: vec![entry_split, entry_purchase],
+            review: None,
+        };
+        let plan = wallet
+            .preflight_psbt_batch_plan(&batch_req)
+            .expect("preflight_psbt_batch_plan succeeds after generic review");
+        batch_req.review = Some(plan.review_binding());
+        let signed = wallet
+            .sign_psbt_batch(&batch_req)
+            .expect("sign_psbt_batch signs both split and purchase atomically");
+        assert_eq!(signed.len(), 2);
+
+        let signed_split = Psbt::deserialize(&B64.decode(&signed[0].psbt).unwrap()).unwrap();
+        assert!(signed_split.inputs[0].final_script_witness.is_some());
+
+        let signed_purchase = Psbt::deserialize(&B64.decode(&signed[1].psbt).unwrap()).unwrap();
+        assert_eq!(signed_purchase.inputs[0].tap_key_sig, Some(foreign_sig));
+        assert!(
+            !signed_purchase.inputs[1].partial_sigs.is_empty(),
+            "purchase input #1 should have buyer partial signature"
+        );
     }
 }

@@ -67,6 +67,9 @@ pub async fn run(cli: &Cli, args: &RuneArgs) -> Result<CommandOutput, AppError> 
                     cli.network_retries,
                 )
                 .await?;
+                if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+                    let _ = persist_wallet_session(&mut session);
+                }
             }
 
             let synced = session.wallet.ordinals_verified();
@@ -107,6 +110,9 @@ pub async fn run(cli: &Cli, args: &RuneArgs) -> Result<CommandOutput, AppError> 
                 cli.network_retries,
             )
             .await?;
+            if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+                let _ = persist_wallet_session(&mut session);
+            }
             let runes = sendable(&session.wallet, &crate::transfer::reserved_inputs(cli)?)?;
             Ok(CommandOutput::Generic(json!({
                 "runes":runes, "cached":false, "synced":true,
@@ -337,6 +343,8 @@ fn save_transfer(
             maybe_write_text(Some(&path.display().to_string()), psbt)?;
         }
         persist_wallet_session(session)?;
+    } else if let Ok(_lock) = crate::lock::ProfileLock::acquire(&session.profile_path) {
+        let _ = persist_wallet_session(session);
     }
     Ok(())
 }

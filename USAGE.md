@@ -1,6 +1,6 @@
 # zinc-cli Usage (Human + Agent)
 
-This guide is task-oriented for `zinc-cli` v0.7.0. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
+This guide is task-oriented for `zinc-cli` v0.7.1. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
 
 ## 1) Command Shape & Global Flags
 
@@ -161,7 +161,7 @@ zinc-cli address payment
 
 Notes:
 - `sync ordinals` performs live Esplora + Ord reconciliation and persists an authenticated sealed Ord details cache encrypted with a dedicated per-profile `<profile>.ordkey` (`0600`).
-- `utxo list` and `rune list` read local cached state by default (`cached: true, synced: false`) and run live reconciliation when `--sync` is passed.
+- `utxo list` and `rune list` read local cached state by default (`cached: true, synced: false`) and run live reconciliation when `--sync` is passed. Live-sync reads (`utxo list --sync`, `balance --sync`, `rune list --sync`, `portfolio`, live `psbt analyze`, `sale review`) persist updated BDK and sealed Ord caches so subsequent reads and syncs avoid redundant full rescans.
 - `utxo list --spendable-only` automatically verifies confirmed and unreserved cardinal outputs. Offline `balance` reports null spendability.
 
 ## 4) Agent Mode & Runtime Schema Introspection
@@ -215,6 +215,7 @@ Rules:
 - For `psbt analyze|sign|broadcast`, provide exactly one of `--psbt`, `--psbt-file`, or `--psbt-stdin`.
 - `--password-stdin` cannot be combined with `--psbt-stdin` or `--batch-stdin`.
 - `--fee-rate` supports fractional `sat/vB` values (`f64`).
+- Live `psbt analyze`, `psbt sign`, and `psbt sign-batch` auto-fetch missing `non_witness_utxo` prevouts from Esplora and verify txid and `witness_utxo` equality, failing closed (`invalid_input`) on any mismatch.
 
 ### Atomic Batch Signing (`psbt sign-batch`)
 
@@ -233,7 +234,7 @@ zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --dry-run
 zinc-cli --agent psbt sign-batch --batch-file /tmp/batch.json --out-file /tmp/batch.signed.json
 ```
 
-If any entry violates `SpendingPolicy`, Ordinal/Rune Shield strict mode, or `zinc-core` batch preflight, the command aborts atomically and signs zero entries.
+For entries with foreign inputs (such as marketplace purchases or 2-entry split + purchase batches), `psbt sign-batch` resolves earlier batch parent prevouts locally before falling back to Esplora and runs `zinc-core`'s authenticated generic PSBT review automatically. If any entry violates `SpendingPolicy`, Ordinal/Rune Shield strict mode, or `zinc-core` batch preflight, the command aborts atomically and signs zero entries.
 
 ## 5b) Verified Sale Authorization (`sale review` & `sale authorize`)
 
@@ -264,7 +265,8 @@ Guardrails enforced on `sale authorize`:
 - `--min-proceeds-sats <u64>` is required and compared against Core-verified minimum net proceeds (`committed_owned_payment_sats - carrier_value_sats`).
 - `--dispose-rune <block:tx>=<raw_u128>` and `--dispose-inscription <id>` must match the exact set of Runes and inscriptions verified on the carrier input.
 - `--ack-carrier-disposal` is required on non-dry-run signing.
-- On Taproot script-path (2-of-2 lockbox) listings, `tap_internal_key` must belong to the active wallet (preserving unilateral key-path cancellation) and every leaf in the Taproot script tree must be disclosed (zero opaque sibling hashes).
+- On Taproot key-path listings, missing `tap_internal_key` is auto-filled when the prevout script matches a wallet Taproot address (indices `0..=20`); foreign or unmatched key-path scripts fail with an actionable `tap_internal_key` error.
+- On Taproot script-path (2-of-2 lockbox) listings, `tap_internal_key` is never auto-filled—it must be supplied explicitly, must belong to the active wallet (preserving unilateral key-path cancellation), and every leaf in the Taproot script tree must be disclosed (zero opaque sibling hashes).
 - Enforces `SpendingPolicy.allow_sale_authorization` and `SpendingPolicy.min_sale_proceeds_sats` (cannot be bypassed by `--policy-mode warn`).
 
 ## 6) Reviewed transfers
@@ -333,7 +335,7 @@ zinc-cli --agent policy show
 
 Enforcement rules:
 - When both user and system policies exist, `zinc-cli` merges them by taking the **strictest** bound for every field (minimum numeric caps, maximum `min_sale_proceeds_sats` floor, logical AND for booleans, set intersection for allowlists).
-- Enforced unconditionally on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`.
+- Enforced unconditionally on `psbt create`, `psbt sign`, `psbt sign-batch`, `psbt broadcast`, `sale authorize`, and `rune send`. Wallet-owned return/change outputs (including change sent back to external Taproot/payment receive addresses) are excluded from `max_sats_per_tx` totals and `allowed_recipients` checks.
 - If `allow_sale_authorization` is omitted and `allow_protected_assets` is `false`, `sale authorize` is blocked by default; set `allow_sale_authorization: true` explicitly to allow verified sales while keeping ordinary protected-asset spends blocked.
 - `--policy-mode warn` **never** bypasses `SpendingPolicy` (violations fail with exit code `14`, `code: "spending_policy_blocked"`).
 - **Threat model:** `<data_dir>/policy.json` protects against accidental LLM mistakes, whereas an adversarial boundary requires root-owned `/etc/zinc-cli/policy.json` or process-isolated `mcp serve` under a separate OS user.

@@ -410,6 +410,11 @@ pub enum PsbtAction {
             help = "Requires --allow-unconfirmed-change. Also accept verified observed foreign SegWit v0 / P2TR key-path witnesses on unconfirmed ancestors (conditional on no same-TXID Tapscript witness substitution before confirmation)"
         )]
         allow_observed_foreign_witness: bool,
+        #[arg(
+            long,
+            help = "Preserve wallet BIP-32 derivation paths and master key fingerprints in the returned PSBT (stripped by default for privacy)"
+        )]
+        keep_derivation: bool,
         #[arg(long)]
         out_file: Option<PathBuf>,
         #[arg(
@@ -442,6 +447,11 @@ pub enum PsbtAction {
             help = "Requires --allow-unconfirmed-change. Also accept verified observed foreign SegWit v0 / P2TR key-path witnesses on unconfirmed ancestors (conditional on no same-TXID Tapscript witness substitution before confirmation)"
         )]
         allow_observed_foreign_witness: bool,
+        #[arg(
+            long,
+            help = "Preserve wallet BIP-32 derivation paths and master key fingerprints in the returned PSBT (stripped by default for privacy)"
+        )]
+        keep_derivation: bool,
         #[arg(long, help = "Write signed batch JSON output to file")]
         out_file: Option<PathBuf>,
         #[arg(
@@ -962,6 +972,11 @@ pub enum SaleAction {
             help = "Explicitly acknowledge carrier disposal, non-expiring partial signature, and uncommitted future fee/destination"
         )]
         ack_carrier_disposal: bool,
+        #[arg(
+            long,
+            help = "Preserve wallet BIP-32 derivation paths and master key fingerprints in the returned PSBT (stripped by default for privacy)"
+        )]
+        keep_derivation: bool,
         #[arg(long, help = "Optional path to write the signed sale PSBT")]
         out_file: Option<PathBuf>,
         #[arg(
@@ -1203,6 +1218,60 @@ mod tests {
         let schema = Cli::try_parse_from(["zinc-cli", "schema", "psbt create"])
             .expect("parse schema with filter");
         assert!(matches!(schema.command, Command::Schema(args) if args.command == ["psbt create"]));
+    }
+
+    #[test]
+    fn parses_keep_derivation_flags_with_false_default() {
+        use super::SaleAction;
+
+        let sign_default = Cli::try_parse_from(["zinc-cli", "psbt", "sign", "--psbt", "cHNidP8="])
+            .expect("parse psbt sign default");
+        assert!(matches!(
+            sign_default.command,
+            Command::Psbt(args) if matches!(args.action, PsbtAction::Sign { keep_derivation: false, .. })
+        ));
+
+        let sign_keep = Cli::try_parse_from([
+            "zinc-cli",
+            "psbt",
+            "sign",
+            "--psbt",
+            "cHNidP8=",
+            "--keep-derivation",
+        ])
+        .expect("parse psbt sign keep-derivation");
+        assert!(matches!(
+            sign_keep.command,
+            Command::Psbt(args) if matches!(args.action, PsbtAction::Sign { keep_derivation: true, .. })
+        ));
+
+        let batch_keep = Cli::try_parse_from([
+            "zinc-cli",
+            "psbt",
+            "sign-batch",
+            "--batch",
+            "[]",
+            "--keep-derivation",
+        ])
+        .expect("parse psbt sign-batch keep-derivation");
+        assert!(matches!(
+            batch_keep.command,
+            Command::Psbt(args) if matches!(args.action, PsbtAction::SignBatch { keep_derivation: true, .. })
+        ));
+
+        let sale_keep = Cli::try_parse_from([
+            "zinc-cli",
+            "sale",
+            "authorize",
+            "--psbt",
+            "cHNidP8=",
+            "--keep-derivation",
+        ])
+        .expect("parse sale authorize keep-derivation");
+        assert!(matches!(
+            sale_keep.command,
+            Command::Sale(args) if matches!(args.action, SaleAction::Authorize { keep_derivation: true, .. })
+        ));
     }
 
     #[cfg(feature = "linked-agents")]

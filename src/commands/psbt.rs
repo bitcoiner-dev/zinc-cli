@@ -215,6 +215,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             finalize,
             allow_unconfirmed_change,
             allow_observed_foreign_witness,
+            keep_derivation,
             out_file,
             dry_run,
         } => {
@@ -243,12 +244,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             } else {
                 Some(sign_input_indices.as_slice())
             };
-            let (analysis, mut typed_analysis, policy) = analyze_psbt_with_typed_policy_for_inputs(
+            let (analysis, typed_analysis, policy) = analyze_psbt_with_typed_policy_for_inputs(
                 &session.wallet,
                 &source,
                 selected_scope,
             )?;
-            mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
             // Enforce SpendingPolicy unconditionally BEFORE signing (never bypassed by --policy-mode warn).
             enforce_policy_for_analysis(
                 &service_config(cli),
@@ -260,6 +260,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             )?;
             enforce_policy_mode(cli, &policy)?;
 
+            let strip_scope = if sign_input_indices.is_empty() {
+                None
+            } else {
+                Some(sign_input_indices.clone())
+            };
             let options = SignOptions {
                 sign_inputs: if sign_input_indices.is_empty() {
                     None
@@ -295,6 +300,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                 .collect();
 
             if *dry_run {
+                persist_dry_run_sync_cache(cli, &mut session);
                 let psbt_sha256 = compute_psbt_sha256(&source);
                 return Ok(CommandOutput::PsbtSign {
                     psbt: source,
@@ -328,6 +334,11 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     .sign_psbt_with_unconfirmed_change(&source, Some(options), unconfirmed_auths)
                     .map_err(map_wallet_error)?
             };
+            let signed = if *keep_derivation {
+                signed
+            } else {
+                strip_wallet_derivation_metadata(&signed, &session.wallet, strip_scope.as_deref())?
+            };
             let psbt_sha256 = compute_psbt_sha256(&signed);
 
             if let Some(path) = out_file {
@@ -351,6 +362,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             batch_stdin,
             allow_unconfirmed_change,
             allow_observed_foreign_witness,
+            keep_derivation,
             out_file,
             dry_run,
         } => {
@@ -460,7 +472,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                         .wallet
                         .capture_generic_psbt_review_with_unconfirmed_change(&entry, &entry_auths)
                 };
-                let (mut typed_analysis, policy) = match capture_result {
+                let (typed_analysis, policy) = match capture_result {
                     Ok(capture) => {
                         let resolved = tokio::time::timeout(
                             Duration::from_secs(timeout_secs),
@@ -486,6 +498,7 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                                 out.is_change = true;
                             }
                         }
+                        mark_wallet_owned_outputs_as_change(&session.wallet, &mut analysis);
                         let policy = derive_psbt_policy_for_inputs(&analysis, scope);
                         (analysis, policy)
                     }
@@ -501,7 +514,6 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     Err(err) => return Err(map_wallet_error(err)),
                 };
 
-                mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
                 enforce_policy_for_analysis(
                     &svc,
                     session.profile.network,
@@ -518,7 +530,12 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
                     ));
                 }
                 all_unconfirmed_auths.extend(entry_auths);
-                policy_by_id.push((entry.id.clone(), entry.psbt.clone(), policy));
+                policy_by_id.push((
+                    entry.id.clone(),
+                    entry.psbt.clone(),
+                    item.sign_inputs.clone(),
+                    policy,
+                ));
                 batch_entries.push(entry);
             }
 
@@ -543,9 +560,10 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             };
 
             if *dry_run {
+                persist_dry_run_sync_cache(cli, &mut session);
                 let preview_entries: Vec<PsbtSignBatchEntryOutput> = policy_by_id
                     .into_iter()
-                    .map(|(id, psbt, policy)| {
+                    .map(|(id, psbt, _, policy)| {
                         let psbt_sha256 = compute_psbt_sha256(&psbt);
                         PsbtSignBatchEntryOutput {
                             id,
@@ -590,11 +608,19 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             };
 
             let mut output_entries = Vec::with_capacity(signed_entries.len());
-            for (signed, (_, _, policy)) in signed_entries.into_iter().zip(policy_by_id) {
-                let psbt_sha256 = compute_psbt_sha256(&signed.psbt);
+            for (signed, (_, _, item_sign_inputs, policy)) in
+                signed_entries.into_iter().zip(policy_by_id)
+            {
+                let item_scope = item_sign_inputs.as_deref().filter(|v| !v.is_empty());
+                let final_psbt = if *keep_derivation {
+                    signed.psbt
+                } else {
+                    strip_wallet_derivation_metadata(&signed.psbt, &session.wallet, item_scope)?
+                };
+                let psbt_sha256 = compute_psbt_sha256(&final_psbt);
                 output_entries.push(PsbtSignBatchEntryOutput {
                     id: signed.id,
-                    psbt: signed.psbt,
+                    psbt: final_psbt,
                     psbt_sha256,
                     safe_to_send: policy.safe_to_send,
                     inscription_risk: policy.inscription_risk.to_string(),
@@ -640,9 +666,8 @@ pub async fn run(cli: &Cli, args: &PsbtArgs) -> Result<CommandOutput, AppError> 
             sync_and_reconcile_live(&mut session, cli.network_timeout_secs, cli.network_retries)
                 .await?;
 
-            let (analysis, mut typed_analysis, policy) =
+            let (analysis, typed_analysis, policy) =
                 analyze_psbt_with_typed_policy(&session.wallet, &source)?;
-            mark_wallet_owned_outputs_as_change(&session.wallet, &mut typed_analysis);
             // Enforce SpendingPolicy unconditionally BEFORE broadcasting (never bypassed by --policy-mode warn).
             enforce_policy_for_analysis(
                 &service_config(cli),
@@ -839,6 +864,145 @@ fn unconfirmed_authorization_metadata(
         obj["entry_id"] = json!(id);
     }
     obj
+}
+
+fn persist_dry_run_sync_cache(cli: &Cli, session: &mut crate::wallet_service::WalletSession) {
+    if crate::needs_lock(&cli.command) {
+        let _ = persist_wallet_session(session);
+    } else if let Ok(_lock) = ProfileLock::acquire(&session.profile_path) {
+        let _ = persist_wallet_session(session);
+    }
+}
+
+fn psbt_input_has_signature(input: &bitcoin::psbt::Input) -> bool {
+    !input.partial_sigs.is_empty()
+        || input.tap_key_sig.is_some()
+        || !input.tap_script_sigs.is_empty()
+        || input.final_script_sig.is_some()
+        || input.final_script_witness.is_some()
+}
+
+fn is_wallet_taproot_key(wallet: &ZincWallet, candidate: bitcoin::XOnlyPublicKey) -> bool {
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let raw_p2tr = bitcoin::ScriptBuf::new_p2tr(&secp, candidate, None);
+    let tweaked_p2tr = bitcoin::ScriptBuf::new_p2tr_tweaked(
+        bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(candidate),
+    );
+    for idx in 0..=20 {
+        let ext_spk = wallet.peek_taproot_address(idx).script_pubkey();
+        if ext_spk == raw_p2tr || ext_spk == tweaked_p2tr {
+            return true;
+        }
+        for change_addr in wallet.peek_change_addresses(idx) {
+            let spk = change_addr.script_pubkey();
+            if spk == raw_p2tr || spk == tweaked_p2tr {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strip wallet BIP-32 derivation paths, Taproot key origins, and matching global XPUBs
+/// from a signed PSBT for privacy.
+///
+/// Foreign inputs, unsigned inputs, signatures/final witnesses, and script-spending fields
+/// (`tap_internal_key`, `tap_scripts`, `tap_merkle_root`, `witness_script`, `redeem_script`)
+/// are preserved untouched.
+pub(crate) fn strip_wallet_derivation_metadata(
+    psbt_base64: &str,
+    wallet: &ZincWallet,
+    signed_inputs: Option<&[usize]>,
+) -> Result<String, AppError> {
+    let bytes = B64
+        .decode(psbt_base64.trim())
+        .map_err(|e| AppError::Invalid(format!("Invalid base64: {e}")))?;
+    let mut psbt =
+        Psbt::deserialize(&bytes).map_err(|e| AppError::Invalid(format!("Invalid PSBT: {e}")))?;
+
+    let owned_scripts = crate::policy::wallet_owned_script_hexes(wallet);
+    let owned_outpoints: HashSet<OutPoint> = wallet
+        .list_utxos()
+        .into_iter()
+        .filter_map(|u| {
+            let txid = u.txid.parse::<Txid>().ok()?;
+            Some(OutPoint::new(txid, u.vout))
+        })
+        .collect();
+
+    let mut wallet_fingerprints: HashSet<bitcoin::bip32::Fingerprint> = HashSet::new();
+    if let Ok(export) = wallet.companion_public_account_export(wallet.active_account_index()) {
+        wallet_fingerprints.insert(bitcoin::bip32::Fingerprint::from(
+            *export.master_fingerprint(),
+        ));
+    }
+
+    for idx in 0..psbt.inputs.len() {
+        if !psbt_input_has_signature(&psbt.inputs[idx]) {
+            continue;
+        }
+        let should_strip = if let Some(selected) = signed_inputs {
+            selected.contains(&idx)
+        } else {
+            let outpoint_owned = psbt
+                .unsigned_tx
+                .input
+                .get(idx)
+                .is_some_and(|txin| owned_outpoints.contains(&txin.previous_output));
+            let script_owned = psbt.spend_utxo(idx).ok().is_some_and(|txout| {
+                owned_scripts.contains(&hex::encode(txout.script_pubkey.as_bytes()))
+            });
+            let tap_key_owned = psbt.inputs[idx]
+                .tap_internal_key
+                .is_some_and(|key| is_wallet_taproot_key(wallet, key));
+            outpoint_owned || script_owned || tap_key_owned
+        };
+        if !should_strip {
+            continue;
+        }
+
+        let input = &mut psbt.inputs[idx];
+        for (fingerprint, _) in input.bip32_derivation.values() {
+            wallet_fingerprints.insert(*fingerprint);
+        }
+        for (_, (fingerprint, _)) in input.tap_key_origins.values() {
+            wallet_fingerprints.insert(*fingerprint);
+        }
+        input.bip32_derivation.clear();
+        input.tap_key_origins.clear();
+    }
+
+    for (vout, output) in psbt.outputs.iter_mut().enumerate() {
+        let script_is_mine = psbt.unsigned_tx.output.get(vout).is_some_and(|txout| {
+            owned_scripts.contains(&hex::encode(txout.script_pubkey.as_bytes()))
+        });
+        if script_is_mine {
+            for (fingerprint, _) in output.bip32_derivation.values() {
+                wallet_fingerprints.insert(*fingerprint);
+            }
+            for (_, (fingerprint, _)) in output.tap_key_origins.values() {
+                wallet_fingerprints.insert(*fingerprint);
+            }
+            output.bip32_derivation.clear();
+            output.tap_key_origins.clear();
+        } else if !wallet_fingerprints.is_empty() {
+            output
+                .bip32_derivation
+                .retain(|_, (fingerprint, _)| !wallet_fingerprints.contains(fingerprint));
+            output
+                .tap_key_origins
+                .retain(|_, (_, (fingerprint, _))| !wallet_fingerprints.contains(fingerprint));
+        }
+    }
+
+    if !wallet_fingerprints.is_empty() {
+        psbt.xpub.retain(|xpub, (fingerprint, _)| {
+            !wallet_fingerprints.contains(fingerprint)
+                && !wallet_fingerprints.contains(&xpub.fingerprint())
+        });
+    }
+
+    Ok(B64.encode(psbt.serialize()))
 }
 
 pub(crate) fn compute_psbt_sha256(psbt_base64: &str) -> String {
@@ -1040,22 +1204,66 @@ fn is_permitted_foreign_partial_sighash_warning(
     is_foreign && is_unselected
 }
 
+fn is_permitted_wallet_rune_default_finding(
+    finding: &zinc_core::review_facts::ReviewFindingV1,
+    permitted_wallet_rune_default_transfer: bool,
+) -> bool {
+    use zinc_core::review_facts::FindingCode;
+    permitted_wallet_rune_default_transfer
+        && finding.severity == WarningLevel::Warn
+        && matches!(finding.code, FindingCode::RuneDefaultTransfer)
+}
+
+fn is_permitted_wallet_rune_default_warning(
+    warning: &str,
+    permitted_wallet_rune_default_transfer: bool,
+) -> bool {
+    permitted_wallet_rune_default_transfer
+        && warning.starts_with(
+            "Inputs hold runes but the transaction has no runestone: all runes will move to output #",
+        )
+}
+
 pub(crate) fn derive_psbt_policy_for_inputs(
     analysis: &AnalysisResult,
     selected_inputs: Option<&[usize]>,
 ) -> PsbtPolicyDecision {
+    use zinc_core::review_facts::FindingCode;
+
     let mut policy_reasons = Vec::new();
     let mut has_danger = matches!(analysis.warning_level, WarningLevel::Danger);
-    // Treat `WarningLevel::Warn` as non-blocking ONLY when every structured finding is a
-    // foreign, unselected `AnyoneCanPay` or `SighashSingle` sighash (matches `zinc-core`'s
-    // `review_facts` rule for marketplace buyer purchases).
-    let only_permitted_foreign_sighash_warns = !analysis.findings.is_empty()
+
+    let first_non_op_return_is_mine = analysis
+        .outputs
+        .iter()
+        .find(|o| !o.is_op_return)
+        .is_some_and(|o| o.is_change);
+    let has_rune_default_external = analysis
+        .findings
+        .iter()
+        .any(|f| matches!(f.code, FindingCode::RuneDefaultExternal));
+    let permitted_wallet_rune_default_transfer = analysis
+        .rune_actions
+        .as_ref()
+        .is_some_and(|r| r.default_transfer_without_runestone)
+        && first_non_op_return_is_mine
+        && !has_rune_default_external
+        && !matches!(analysis.warning_level, WarningLevel::Danger);
+
+    // Treat `WarningLevel::Warn` as non-blocking ONLY when every structured finding is either
+    // a foreign, unselected `AnyoneCanPay`/`SighashSingle` sighash or a verified wallet-owned
+    // `RuneDefaultTransfer` (without `RuneDefaultExternal` or `Danger`).
+    let only_permitted_warns = !analysis.findings.is_empty()
         && analysis.findings.iter().all(|finding| {
             finding.severity == WarningLevel::Safe
                 || is_permitted_foreign_partial_sighash_finding(finding, analysis, selected_inputs)
+                || is_permitted_wallet_rune_default_finding(
+                    finding,
+                    permitted_wallet_rune_default_transfer,
+                )
         });
-    let mut has_warn = matches!(analysis.warning_level, WarningLevel::Warn)
-        && !only_permitted_foreign_sighash_warns;
+    let mut has_warn =
+        matches!(analysis.warning_level, WarningLevel::Warn) && !only_permitted_warns;
 
     if !analysis.inscriptions_burned.is_empty() {
         has_danger = true;
@@ -1092,8 +1300,12 @@ pub(crate) fn derive_psbt_policy_for_inputs(
                 runes.burned.len()
             ));
         }
-        if runes.default_transfer_without_runestone {
-            has_warn = true;
+        if runes.default_transfer_without_runestone && !permitted_wallet_rune_default_transfer {
+            if !first_non_op_return_is_mine || has_rune_default_external {
+                has_danger = true;
+            } else {
+                has_warn = true;
+            }
             policy_reasons.push(
                 "inputs hold runes without a runestone (default transfer to first non-OP_RETURN output)"
                     .to_string(),
@@ -1116,7 +1328,12 @@ pub(crate) fn derive_psbt_policy_for_inputs(
     }
 
     for finding in &analysis.findings {
-        if is_permitted_foreign_partial_sighash_finding(finding, analysis, selected_inputs) {
+        if is_permitted_foreign_partial_sighash_finding(finding, analysis, selected_inputs)
+            || is_permitted_wallet_rune_default_finding(
+                finding,
+                permitted_wallet_rune_default_transfer,
+            )
+        {
             continue;
         }
         match finding.severity {
@@ -1135,6 +1352,10 @@ pub(crate) fn derive_psbt_policy_for_inputs(
     for warning in &analysis.warnings {
         if warning.trim().is_empty()
             || is_permitted_foreign_partial_sighash_warning(warning, analysis, selected_inputs)
+            || is_permitted_wallet_rune_default_warning(
+                warning,
+                permitted_wallet_rune_default_transfer,
+            )
         {
             continue;
         }
@@ -1181,8 +1402,9 @@ pub(crate) fn analyze_psbt_with_typed_policy_for_inputs(
     selected_inputs: Option<&[usize]>,
 ) -> Result<(Value, AnalysisResult, PsbtPolicyDecision), AppError> {
     let analysis_json = wallet.analyze_psbt(source).map_err(map_wallet_error)?;
-    let typed: AnalysisResult = serde_json::from_str(&analysis_json)
+    let mut typed: AnalysisResult = serde_json::from_str(&analysis_json)
         .map_err(|e| AppError::Internal(format!("invalid Shield AnalysisResult json: {e}")))?;
+    mark_wallet_owned_outputs_as_change(wallet, &mut typed);
     let parsed: Value = serde_json::from_str(&analysis_json)
         .map_err(|e| AppError::Internal(format!("invalid analysis json: {e}")))?;
     let policy = derive_psbt_policy_for_inputs(&typed, selected_inputs);
@@ -2079,5 +2301,370 @@ mod tests {
         let err = resolve_unconfirmed_change_policy(false, true).unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[test]
+    fn strip_wallet_derivation_metadata_strips_signed_wallet_fields_and_preserves_foreign_and_scripts(
+    ) {
+        use super::strip_wallet_derivation_metadata;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use bitcoin::bip32::{DerivationPath, Fingerprint, Xpriv, Xpub};
+        use bitcoin::hashes::Hash;
+        use bitcoin::psbt::Psbt;
+        use bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TapNodeHash};
+        use bitcoin::{
+            Amount, OutPoint, PublicKey, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness,
+            XOnlyPublicKey,
+        };
+        use std::str::FromStr;
+        use zinc_core::{AddressScheme, WalletBuilder, ZincMnemonic};
+
+        let mnemonic = ZincMnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .expect("mnemonic");
+        let wallet = WalletBuilder::from_mnemonic(bitcoin::Network::Regtest, &mnemonic)
+            .with_scheme(AddressScheme::Dual)
+            .build()
+            .expect("wallet");
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let pay_spk = wallet
+            .peek_payment_address(0)
+            .expect("pay0")
+            .script_pubkey();
+        let tap_spk = wallet.peek_taproot_address(0).script_pubkey();
+        let tap_pk_bytes = hex::decode(wallet.get_taproot_public_key(0).expect("tap pk")).unwrap();
+        let tap_xonly_slice = if tap_pk_bytes.len() == 33 {
+            &tap_pk_bytes[1..33]
+        } else {
+            &tap_pk_bytes[..]
+        };
+        let wallet_tap_xonly = XOnlyPublicKey::from_slice(tap_xonly_slice).unwrap();
+
+        let foreign_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let foreign_pub = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &foreign_secret);
+        let (foreign_xonly, _) = foreign_pub.x_only_public_key();
+        let foreign_spk = ScriptBuf::new_p2tr(&secp, foreign_xonly, None);
+
+        let wallet_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let wallet_pub = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &wallet_secret);
+
+        let extra_secret = bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let extra_pub = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &extra_secret);
+        let extra_spk = ScriptBuf::new_p2wpkh(&PublicKey::new(extra_pub).wpubkey_hash().unwrap());
+
+        let wallet_fp = Fingerprint::from([0xaa, 0xbb, 0xcc, 0xdd]);
+        let foreign_fp = Fingerprint::from([0x11, 0x22, 0x33, 0x44]);
+        let wallet_path = DerivationPath::from_str("m/84'/1'/0'/0/0").unwrap();
+        let foreign_path = DerivationPath::from_str("m/86'/1'/0'/0/0").unwrap();
+
+        let leaf_script = ScriptBuf::from_bytes(vec![0x51]);
+        let leaf_hash = TapLeafHash::from_script(&leaf_script, LeafVersion::TapScript);
+        let merkle_root = TapNodeHash::from(leaf_hash);
+        let control_block = ControlBlock {
+            leaf_version: LeafVersion::TapScript,
+            output_key_parity: bitcoin::key::Parity::Even,
+            internal_key: wallet_tap_xonly,
+            merkle_branch: bitcoin::taproot::TaprootMerkleBranch::from([]),
+        };
+
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([0x10; 32]), 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([0x12; 32]), 0),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([0x13; 32]), 0),
+                    ..Default::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: pay_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(20_000),
+                    script_pubkey: extra_spk,
+                },
+                TxOut {
+                    value: Amount::from_sat(30_000),
+                    script_pubkey: foreign_spk.clone(),
+                },
+            ],
+        };
+
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+
+        // Input 0: foreign already-signed Taproot input.
+        let foreign_sig = bitcoin::taproot::Signature {
+            signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&[0x77; 64]).unwrap(),
+            sighash_type: bitcoin::TapSighashType::SinglePlusAnyoneCanPay,
+        };
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(546),
+            script_pubkey: foreign_spk,
+        });
+        psbt.inputs[0].tap_key_sig = Some(foreign_sig);
+        psbt.inputs[0].tap_internal_key = Some(foreign_xonly);
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(foreign_pub, (foreign_fp, foreign_path.clone()));
+        psbt.inputs[0]
+            .tap_key_origins
+            .insert(foreign_xonly, (vec![], (foreign_fp, foreign_path.clone())));
+
+        // Input 1: signed wallet P2WPKH input with partial_sigs, witness_script, and redeem_script.
+        let dummy_ecdsa = bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(
+            &bitcoin::secp256k1::Message::from_digest([0x22; 32]),
+            &wallet_secret,
+        ));
+        let dummy_witness_script = ScriptBuf::from_bytes(vec![0x52]);
+        let dummy_redeem_script = ScriptBuf::from_bytes(vec![0x53]);
+        psbt.inputs[1].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: pay_spk.clone(),
+        });
+        psbt.inputs[1]
+            .partial_sigs
+            .insert(PublicKey::new(wallet_pub), dummy_ecdsa);
+        psbt.inputs[1].witness_script = Some(dummy_witness_script.clone());
+        psbt.inputs[1].redeem_script = Some(dummy_redeem_script.clone());
+        psbt.inputs[1]
+            .bip32_derivation
+            .insert(wallet_pub, (wallet_fp, wallet_path.clone()));
+
+        // Input 2: finalized wallet Taproot input with tap_scripts, tap_internal_key, tap_merkle_root.
+        let mut final_witness = Witness::new();
+        final_witness.push([0x88; 64]);
+        psbt.inputs[2].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(25_000),
+            script_pubkey: tap_spk,
+        });
+        psbt.inputs[2].final_script_witness = Some(final_witness.clone());
+        psbt.inputs[2].tap_internal_key = Some(wallet_tap_xonly);
+        psbt.inputs[2].tap_merkle_root = Some(merkle_root);
+        psbt.inputs[2].tap_scripts.insert(
+            control_block.clone(),
+            (leaf_script.clone(), LeafVersion::TapScript),
+        );
+        psbt.inputs[2].tap_key_origins.insert(
+            wallet_tap_xonly,
+            (vec![leaf_hash], (wallet_fp, wallet_path.clone())),
+        );
+
+        // Input 3: unsigned wallet input (must NOT be stripped).
+        psbt.inputs[3].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(15_000),
+            script_pubkey: pay_spk,
+        });
+        psbt.inputs[3]
+            .bip32_derivation
+            .insert(wallet_pub, (wallet_fp, wallet_path.clone()));
+
+        // Outputs: wallet-owned (0), mixed-fingerprint non-scanned (1), foreign (2).
+        psbt.outputs[0]
+            .bip32_derivation
+            .insert(wallet_pub, (wallet_fp, wallet_path.clone()));
+        psbt.outputs[1]
+            .bip32_derivation
+            .insert(wallet_pub, (wallet_fp, wallet_path.clone()));
+        psbt.outputs[1]
+            .bip32_derivation
+            .insert(foreign_pub, (foreign_fp, foreign_path.clone()));
+        psbt.outputs[2]
+            .bip32_derivation
+            .insert(foreign_pub, (foreign_fp, foreign_path.clone()));
+        psbt.outputs[2]
+            .tap_key_origins
+            .insert(foreign_xonly, (vec![], (foreign_fp, foreign_path.clone())));
+
+        // Global xpubs: one matching wallet_fp, one matching foreign_fp.
+        let owned_ext_key = Xpub::from_priv(
+            &secp,
+            &Xpriv::new_master(bitcoin::Network::Regtest, &[0x61; 32]).unwrap(),
+        );
+        let peer_ext_key = Xpub::from_priv(
+            &secp,
+            &Xpriv::new_master(bitcoin::Network::Regtest, &[0x62; 32]).unwrap(),
+        );
+        psbt.xpub
+            .insert(owned_ext_key, (wallet_fp, wallet_path.clone()));
+        psbt.xpub
+            .insert(peer_ext_key, (foreign_fp, foreign_path.clone()));
+
+        let raw_b64 = B64.encode(psbt.serialize());
+
+        for scope in [Some(&[1usize, 2, 3][..]), None] {
+            let stripped_b64 = strip_wallet_derivation_metadata(&raw_b64, &wallet, scope)
+                .expect("strip derivation metadata");
+            let stripped = Psbt::deserialize(&B64.decode(&stripped_b64).unwrap()).unwrap();
+
+            // Foreign input #0 is completely untouched.
+            assert_eq!(stripped.inputs[0].tap_key_sig, Some(foreign_sig));
+            assert_eq!(stripped.inputs[0].tap_internal_key, Some(foreign_xonly));
+            assert_eq!(stripped.inputs[0].bip32_derivation.len(), 1);
+            assert_eq!(stripped.inputs[0].tap_key_origins.len(), 1);
+
+            // Signed wallet input #1 has derivation cleared, sigs & scripts preserved.
+            assert!(stripped.inputs[1].bip32_derivation.is_empty());
+            assert_eq!(stripped.inputs[1].partial_sigs.len(), 1);
+            assert_eq!(
+                stripped.inputs[1].witness_script.as_ref(),
+                Some(&dummy_witness_script)
+            );
+            assert_eq!(
+                stripped.inputs[1].redeem_script.as_ref(),
+                Some(&dummy_redeem_script)
+            );
+
+            // Finalized wallet input #2 has tap_key_origins cleared, witness & Taproot tree preserved.
+            assert!(stripped.inputs[2].tap_key_origins.is_empty());
+            assert_eq!(
+                stripped.inputs[2].final_script_witness.as_ref(),
+                Some(&final_witness)
+            );
+            assert_eq!(stripped.inputs[2].tap_internal_key, Some(wallet_tap_xonly));
+            assert_eq!(stripped.inputs[2].tap_merkle_root, Some(merkle_root));
+            assert_eq!(stripped.inputs[2].tap_scripts.len(), 1);
+            assert!(stripped.inputs[2].tap_scripts.contains_key(&control_block));
+
+            // Unsigned wallet input #3 is NOT stripped.
+            assert_eq!(stripped.inputs[3].bip32_derivation.len(), 1);
+
+            // Outputs: wallet output cleared; mixed output strips only wallet_fp; foreign preserved.
+            assert!(stripped.outputs[0].bip32_derivation.is_empty());
+            assert_eq!(stripped.outputs[1].bip32_derivation.len(), 1);
+            assert!(stripped.outputs[1]
+                .bip32_derivation
+                .contains_key(&foreign_pub));
+            assert_eq!(stripped.outputs[2].bip32_derivation.len(), 1);
+            assert_eq!(stripped.outputs[2].tap_key_origins.len(), 1);
+
+            // Global xpub strips owned_ext_key and keeps peer_ext_key.
+            assert!(!stripped.xpub.contains_key(&owned_ext_key));
+            assert!(stripped.xpub.contains_key(&peer_ext_key));
+        }
+    }
+
+    #[test]
+    fn rune_default_transfer_allowed_for_wallet_output_and_blocked_for_external() {
+        use zinc_core::ordinals::shield::{InputInfo, OutputInfo};
+
+        let make_output = |vout: u32, is_op_return: bool, is_change: bool| OutputInfo {
+            vout,
+            value: if is_op_return { 0 } else { 546 },
+            script_pubkey: String::new(),
+            address: None,
+            is_change,
+            inscriptions: vec![],
+            runes: vec![],
+            is_op_return,
+            is_dust: false,
+            rare_sats: vec![],
+        };
+
+        let make_input = |is_mine: bool| InputInfo {
+            txid: "00".repeat(32),
+            vout: 0,
+            value: 546,
+            script_pubkey: String::new(),
+            address: None,
+            is_mine,
+            inscriptions: vec![],
+            runes: vec![],
+            rare_sats: vec![],
+            confirmation: None,
+            signature_status: None,
+        };
+
+        // Case 1: Output 0 is wallet-owned (combined with foreign unselected 0x83 input #1) -> allowed!
+        let mut owned_default = clean_analysis();
+        owned_default.warning_level = WarningLevel::Warn;
+        owned_default.inputs = vec![make_input(true), make_input(false)];
+        owned_default.outputs = vec![make_output(0, false, true), make_output(1, false, false)];
+        owned_default.rune_actions = Some(RuneActions {
+            has_runestone: false,
+            default_transfer_without_runestone: true,
+            ..RuneActions::default()
+        });
+        owned_default.findings = vec![
+            ReviewFindingV1 {
+                code: FindingCode::RuneDefaultTransfer,
+                severity: WarningLevel::Warn,
+                input_index: None,
+            },
+            ReviewFindingV1 {
+                code: FindingCode::AnyoneCanPay,
+                severity: WarningLevel::Warn,
+                input_index: Some(1),
+            },
+            ReviewFindingV1 {
+                code: FindingCode::SighashSingle,
+                severity: WarningLevel::Warn,
+                input_index: Some(1),
+            },
+        ];
+        owned_default.warnings = vec![
+            "Inputs hold runes but the transaction has no runestone: all runes will move to output #0."
+                .to_string(),
+            "Input #1 uses ANYONECANPAY. Inputs can be added.".to_string(),
+            "Input #1 uses SIGHASH_SINGLE. Check output matching.".to_string(),
+        ];
+
+        let allowed = derive_psbt_policy_for_inputs(&owned_default, Some(&[0]));
+        assert!(allowed.safe_to_send, "reasons={:?}", allowed.policy_reasons);
+        assert_eq!(allowed.inscription_risk, "none");
+        assert!(allowed.policy_reasons.is_empty());
+        assert!(!strict_mode_should_block(&allowed));
+
+        // Case 2: Output 0 is OP_RETURN and first non-OP_RETURN output #1 is wallet-owned -> allowed!
+        let mut op_return_first = owned_default.clone();
+        op_return_first.outputs = vec![
+            make_output(0, true, false),
+            make_output(1, false, true),
+            make_output(2, false, false),
+        ];
+        op_return_first.warnings[0] =
+            "Inputs hold runes but the transaction has no runestone: all runes will move to output #1."
+                .to_string();
+        let allowed_after_op_return = derive_psbt_policy_for_inputs(&op_return_first, Some(&[0]));
+        assert!(allowed_after_op_return.safe_to_send);
+        assert_eq!(allowed_after_op_return.inscription_risk, "none");
+        assert!(!strict_mode_should_block(&allowed_after_op_return));
+
+        // Case 3: Output 0 is external (is_change == false) -> strictly Danger & blocked!
+        let mut external_default = owned_default.clone();
+        external_default.outputs = vec![make_output(0, false, false), make_output(1, false, true)];
+        let blocked_external = derive_psbt_policy_for_inputs(&external_default, Some(&[0]));
+        assert!(!blocked_external.safe_to_send);
+        assert_eq!(blocked_external.inscription_risk, "high");
+        assert!(strict_mode_should_block(&blocked_external));
+
+        // Case 4: RuneDefaultExternal finding present -> strictly Danger & blocked even if output 0 says is_change!
+        let mut explicit_external = owned_default;
+        explicit_external.warning_level = WarningLevel::Danger;
+        explicit_external.findings.push(ReviewFindingV1 {
+            code: FindingCode::RuneDefaultExternal,
+            severity: WarningLevel::Danger,
+            input_index: None,
+        });
+        let blocked_finding = derive_psbt_policy_for_inputs(&explicit_external, Some(&[0]));
+        assert!(!blocked_finding.safe_to_send);
+        assert_eq!(blocked_finding.inscription_risk, "high");
+        assert!(strict_mode_should_block(&blocked_finding));
     }
 }

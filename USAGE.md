@@ -1,6 +1,6 @@
 # zinc-cli Usage (Human + Agent)
 
-This guide is task-oriented for `zinc-cli` v0.7.1. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
+This guide is task-oriented for `zinc-cli` v0.8.1. For formal response contracts and field schemas, see [COMMAND_CONTRACT_V1.md](./COMMAND_CONTRACT_V1.md) and [SCHEMAS.md](./SCHEMAS.md). For AI agent instructions, see [SKILL.md](./SKILL.md).
 
 ## 1) Command Shape & Global Flags
 
@@ -161,7 +161,7 @@ zinc-cli address payment
 
 Notes:
 - `sync ordinals` performs live Esplora + Ord reconciliation and persists an authenticated sealed Ord details cache encrypted with a dedicated per-profile `<profile>.ordkey` (`0600`).
-- `utxo list` and `rune list` read local cached state by default (`cached: true, synced: false`) and run live reconciliation when `--sync` is passed. Live-sync reads (`utxo list --sync`, `balance --sync`, `rune list --sync`, `portfolio`, live `psbt analyze`, `sale review`) persist updated BDK and sealed Ord caches so subsequent reads and syncs avoid redundant full rescans.
+- `utxo list` and `rune list` read local cached state by default (`cached: true, synced: false`) and run live reconciliation when `--sync` is passed. Live-sync reads and dry runs (`utxo list --sync`, `balance --sync`, `rune list --sync`, `portfolio`, live `psbt analyze`, `psbt sign --dry-run`, `psbt sign-batch --dry-run`, `sale review`) persist updated BDK and sealed Ord caches under a brief advisory lock so subsequent reads and signing runs avoid redundant full rescans.
 - `utxo list --spendable-only` automatically verifies confirmed and unreserved cardinal outputs. Offline `balance` reports null spendability.
 
 ## 4) Agent Mode & Runtime Schema Introspection
@@ -216,6 +216,9 @@ Rules:
 - `--password-stdin` cannot be combined with `--psbt-stdin` or `--batch-stdin`.
 - `--fee-rate` supports fractional `sat/vB` values (`f64`).
 - Live `psbt analyze`, `psbt sign`, and `psbt sign-batch` auto-fetch missing `non_witness_utxo` prevouts from Esplora and verify txid and `witness_utxo` equality, failing closed (`invalid_input`) on any mismatch.
+- `psbt sign --dry-run` and `psbt sign-batch --dry-run` persist freshly synced BDK/Ord caches under a brief advisory lock without signing or writing `--out-file`.
+- For privacy, `psbt sign` and `psbt sign-batch` strip wallet `bip32_derivation`, `tap_key_origins`, and matching global `xpub` entries from signed PSBTs by default (leaving foreign/unsigned inputs and Taproot script/internal-key fields intact). Pass `--keep-derivation` if a downstream tool explicitly requires wallet derivation paths or master key fingerprints.
+- In `--policy-mode strict`, `RuneDefaultTransfer` (no Runestone) is permitted on `psbt sign` and `psbt sign-batch` when the first non-`OP_RETURN` output is verified wallet-owned; `RuneDefaultExternal` (routing default Runes to any non-wallet output) remains strictly blocked as `Danger`.
 
 ### Atomic Batch Signing (`psbt sign-batch`)
 
@@ -290,6 +293,7 @@ Guardrails enforced on `sale authorize`:
 - `--ack-carrier-disposal` is required on non-dry-run signing.
 - On Taproot key-path listings, missing `tap_internal_key` is auto-filled when the prevout script matches a wallet Taproot address (indices `0..=20`); foreign or unmatched key-path scripts fail with an actionable `tap_internal_key` error.
 - On Taproot script-path (2-of-2 lockbox) listings, `tap_internal_key` is never auto-filled—it must be supplied explicitly, must belong to the active wallet (preserving unilateral key-path cancellation), and every leaf in the Taproot script tree must be disclosed (zero opaque sibling hashes).
+- Wallet `bip32_derivation`, `tap_key_origins`, and matching global `xpub` entries are stripped from the signed PSBT by default for privacy; pass `--keep-derivation` to preserve them.
 - Enforces `SpendingPolicy.allow_sale_authorization` and `SpendingPolicy.min_sale_proceeds_sats` (cannot be bypassed by `--policy-mode warn`).
 
 ## 6) Reviewed transfers
@@ -301,7 +305,7 @@ zinc-cli --agent --idempotency-key "$REQUEST_ID" transfer plan --kind rune --req
 zinc-cli --agent operation status --plan-id "$PLAN"
 ```
 
-Use exactly one string quantity, `amount_raw` or `amount_display`. Verify the output allocation including change. Obtain operator approval on the signer or use an existing grant. `transfer execute --plan-id "$PLAN"` signs and submits. For uncertain outcomes use `operation status --plan-id "$PLAN" --refresh`. Never rebuild a payment on timeout or remove its intent by falling back to generic signing.
+Use exactly one string quantity, `amount_raw` or `amount_display`. Verify the output allocation including change. Obtain operator approval on the signer or use an existing grant. `transfer execute --plan-id "$PLAN"` signs and submits (`--sign-only` exports the signed PSBT with wallet derivation metadata stripped for privacy). For uncertain outcomes use `operation status --plan-id "$PLAN" --refresh`. Never rebuild a payment on timeout or remove its intent by falling back to generic signing.
 
 ## 7) BIP-322 Simple Message Proofs
 

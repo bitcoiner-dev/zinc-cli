@@ -467,8 +467,13 @@ async fn execute(
     // Write ahead of any irreversible effect. A crash here requires reconciliation by txid.
     j.store(cli, &r)?;
     if sign_only {
+        let stripped = crate::commands::psbt::strip_wallet_derivation_metadata(
+            &signed,
+            &session.wallet,
+            None,
+        )?;
         let mut result = r.view();
-        result["psbt"] = json!(signed);
+        result["psbt"] = json!(stripped);
         return Ok(CommandOutput::Generic(result));
     }
     let outcome = tokio::time::timeout(

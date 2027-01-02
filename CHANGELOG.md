@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.1] - 2027-01-01
+
+### Added
+- **Default PSBT wallet derivation metadata stripping (`--keep-derivation` opt-in):**
+  - Strips wallet `bip32_derivation`, `tap_key_origins`, and matching global `xpub` entries from signed PSBTs by default across `psbt sign`, `psbt sign-batch`, `sale authorize`, and `transfer execute --sign-only` (before hashing `psbt_sha256` and writing `--out-file`), while leaving foreign/unsigned inputs, `tap_internal_key`, `tap_scripts`, `tap_merkle_root`, `witness_script`, and `redeem_script` intact.
+  - Added opt-in `--keep-derivation` flag to `psbt sign`, `psbt sign-batch`, and `sale authorize` (and optional `keep_derivation` boolean to MCP `psbt_sign`, `psbt_sign_batch`, and `sale_authorize`) for workflows that explicitly need wallet BIP-32 derivation metadata preserved.
+
+### Changed & Fixed
+- **Strict-mode wallet-owned `RuneDefaultTransfer` support (`psbt sign` & `psbt sign-batch`):**
+  - Permits `RuneDefaultTransfer` (Rune transfer without a Runestone) in `--policy-mode strict` when the first non-`OP_RETURN` output is verified wallet-owned, while keeping `RuneDefaultExternal` (default Rune routing to any non-wallet output) strictly blocked as `Danger`.
+- **Dry-run live-sync cache persistence (`psbt sign --dry-run` & `psbt sign-batch --dry-run`):**
+  - Persists freshly synced BDK chain state and sealed Ord caches under a brief advisory profile lock on `psbt sign --dry-run` and `psbt sign-batch --dry-run` (matching `psbt analyze` and `sale review`) so subsequent signing runs avoid redundant rescans.
+- **Schema error-code introspection (`zinc-cli --agent schema`):**
+  - Advertises the exit-`14` `sale_*` (`sale_asset_mismatch`, `sale_proceeds_below_minimum`, `sale_lockbox_unsafe`, `sale_ack_required`) and `unconfirmed_change_*` (`unconfirmed_change_envelope_capable`, `unconfirmed_change_witness_changed`, `unconfirmed_change_protected`, `unconfirmed_change_foreign_sats`, `unconfirmed_change_rune_route`, `unconfirmed_change_stale`, `unconfirmed_change_no_longer_pending`, `unconfirmed_change_unavailable`) policy sub-codes alongside `policy_blocked` and `spending_policy_blocked` in the `Policy` entry of `error_codes`.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added

@@ -71,6 +71,7 @@ pub async fn run(cli: &Cli, args: &SaleArgs) -> Result<CommandOutput, AppError> 
                     dispose_runes: &[],
                     dispose_inscriptions: &[],
                     ack_carrier_disposal: false,
+                    keep_derivation: false,
                     out_file: None,
                     dry_run: true,
                 },
@@ -88,6 +89,7 @@ pub async fn run(cli: &Cli, args: &SaleArgs) -> Result<CommandOutput, AppError> 
             dispose_rune,
             dispose_inscription,
             ack_carrier_disposal,
+            keep_derivation,
             out_file,
             dry_run,
         } => {
@@ -104,6 +106,7 @@ pub async fn run(cli: &Cli, args: &SaleArgs) -> Result<CommandOutput, AppError> 
                     dispose_runes: dispose_rune,
                     dispose_inscriptions: dispose_inscription,
                     ack_carrier_disposal: *ack_carrier_disposal,
+                    keep_derivation: *keep_derivation,
                     out_file: out_file.as_deref(),
                     dry_run: *dry_run,
                 },
@@ -113,6 +116,7 @@ pub async fn run(cli: &Cli, args: &SaleArgs) -> Result<CommandOutput, AppError> 
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SaleFlowParams<'a> {
     psbt: Option<&'a str>,
     psbt_file: Option<&'a Path>,
@@ -124,6 +128,7 @@ struct SaleFlowParams<'a> {
     dispose_runes: &'a [String],
     dispose_inscriptions: &'a [String],
     ack_carrier_disposal: bool,
+    keep_derivation: bool,
     out_file: Option<&'a Path>,
     dry_run: bool,
 }
@@ -366,10 +371,29 @@ async fn execute_sale_flow(
         })?
         .psbt
         .clone();
-    let signed_parent = signed_entries
+    let signed_sale = if params.keep_derivation {
+        signed_sale
+    } else {
+        crate::commands::psbt::strip_wallet_derivation_metadata(
+            &signed_sale,
+            &session.wallet,
+            Some(&[0]),
+        )?
+    };
+    let signed_parent = match signed_entries
         .iter()
         .find(|e| e.id == "parent")
-        .map(|e| e.psbt.clone());
+        .map(|e| e.psbt.clone())
+    {
+        Some(parent) if !params.keep_derivation => {
+            Some(crate::commands::psbt::strip_wallet_derivation_metadata(
+                &parent,
+                &session.wallet,
+                None,
+            )?)
+        }
+        other => other,
+    };
 
     let psbt_sha256 = compute_psbt_sha256(&signed_sale);
     if let Some(path) = params.out_file {

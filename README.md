@@ -36,7 +36,7 @@ Minimum Supported Rust Version (MSRV): **1.88**.
 
 ## Agent quick start
 
-Install 0.8.0 with `cargo install zinc-wallet-cli --version 0.8.0 --locked --features mcp`. Start with an operator-configured watch-only profile.
+Install 0.8.1 with `cargo install zinc-wallet-cli --version 0.8.1 --locked --features mcp`. Start with an operator-configured watch-only profile.
 
 ```bash
 zinc-cli --agent wallet info

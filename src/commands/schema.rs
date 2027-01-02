@@ -534,11 +534,23 @@ fn error_codes_table() -> Vec<ErrorCodeInfo> {
             variant: "Policy".to_string(),
             error_type: AppError::Policy(String::new()).tag().to_string(),
             exit_code: AppError::Policy(String::new()).exit_code(),
-            default_code: "policy_blocked|spending_policy_blocked".to_string(),
+            default_code: concat!(
+                "policy_blocked|spending_policy_blocked|",
+                "sale_asset_mismatch|sale_proceeds_below_minimum|sale_lockbox_unsafe|sale_ack_required|",
+                "unconfirmed_change_envelope_capable|unconfirmed_change_witness_changed|",
+                "unconfirmed_change_protected|unconfirmed_change_foreign_sats|",
+                "unconfirmed_change_rune_route|unconfirmed_change_stale|",
+                "unconfirmed_change_no_longer_pending|unconfirmed_change_unavailable"
+            )
+            .to_string(),
             retryable_by_default: false,
-            description:
-                "Blocked by Ordinal/Rune Shield strict policy ('policy_blocked') or SpendingPolicy guardrails ('spending_policy_blocked')."
-                    .to_string(),
+            description: concat!(
+                "Blocked by Ordinal/Rune Shield strict policy ('policy_blocked'), ",
+                "SpendingPolicy guardrails ('spending_policy_blocked'), ",
+                "sale authorization safety gates ('sale_asset_mismatch', 'sale_proceeds_below_minimum', 'sale_lockbox_unsafe', 'sale_ack_required'), ",
+                "or unconfirmed-change provenance proofs ('unconfirmed_change_envelope_capable', 'unconfirmed_change_witness_changed', 'unconfirmed_change_protected', 'unconfirmed_change_foreign_sats', 'unconfirmed_change_rune_route', 'unconfirmed_change_stale', 'unconfirmed_change_no_longer_pending', 'unconfirmed_change_unavailable')."
+            )
+            .to_string(),
         },
         ErrorCodeInfo {
             variant: "NotFound".to_string(),
@@ -611,6 +623,43 @@ mod tests {
 
         let errors = doc["error_codes"].as_array().expect("error_codes");
         assert!(errors.len() >= 11);
+        let policy_error = errors
+            .iter()
+            .find(|entry| entry["variant"] == "Policy")
+            .expect("Policy error_codes entry");
+        let policy_default_code = policy_error["default_code"]
+            .as_str()
+            .expect("Policy default_code string");
+        let policy_description = policy_error["description"]
+            .as_str()
+            .expect("Policy description string");
+        for expected_subcode in [
+            "policy_blocked",
+            "spending_policy_blocked",
+            "sale_",
+            "sale_asset_mismatch",
+            "sale_proceeds_below_minimum",
+            "sale_lockbox_unsafe",
+            "sale_ack_required",
+            "unconfirmed_change_",
+            "unconfirmed_change_envelope_capable",
+            "unconfirmed_change_witness_changed",
+            "unconfirmed_change_protected",
+            "unconfirmed_change_foreign_sats",
+            "unconfirmed_change_rune_route",
+            "unconfirmed_change_stale",
+            "unconfirmed_change_no_longer_pending",
+            "unconfirmed_change_unavailable",
+        ] {
+            assert!(
+                policy_default_code.contains(expected_subcode),
+                "Policy default_code missing '{expected_subcode}': {policy_default_code}"
+            );
+            assert!(
+                policy_description.contains(expected_subcode),
+                "Policy description missing '{expected_subcode}': {policy_description}"
+            );
+        }
 
         let schemas = doc["schemas"].as_object().expect("schemas object");
         for key in [

@@ -628,6 +628,7 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                     .unwrap_or(false),
                 allow_observed_foreign_witness: opt_bool(args, "allow_observed_foreign_witness")?
                     .unwrap_or(false),
+                keep_derivation: opt_bool(args, "keep_derivation")?.unwrap_or(false),
                 out_file: None,
                 dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
             },
@@ -658,6 +659,7 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                         "allow_observed_foreign_witness",
                     )?
                     .unwrap_or(false),
+                    keep_derivation: opt_bool(args, "keep_derivation")?.unwrap_or(false),
                     out_file: None,
                     dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
                 },
@@ -685,6 +687,7 @@ fn build_tool_cli(base_cli: &Cli, tool_name: &str, args: &Value) -> Result<Cli, 
                 dispose_rune: opt_string_vec(args, "dispose_runes")?,
                 dispose_inscription: opt_string_vec(args, "dispose_inscriptions")?,
                 ack_carrier_disposal: opt_bool(args, "ack_carrier_disposal")?.unwrap_or(false),
+                keep_derivation: opt_bool(args, "keep_derivation")?.unwrap_or(false),
                 out_file: None,
                 dry_run: opt_bool(args, "dry_run")?.unwrap_or(false),
             },
@@ -1187,7 +1190,7 @@ fn tool_definitions(cli: &Cli) -> Vec<Value> {
         "psbt sign",
         "Sign a policy-compliant PSBT. Requires independent signing authority.",
         object(
-            json!({"psbt":text,"sign_inputs":text,"sighash":sighash,"finalize":flag,"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"dry_run":flag}),
+            json!({"psbt":text,"sign_inputs":text,"sighash":sighash,"finalize":flag,"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"keep_derivation":flag,"dry_run":flag}),
             &["psbt"],
         ),
     );
@@ -1206,7 +1209,7 @@ fn tool_definitions(cli: &Cli) -> Vec<Value> {
         "psbt sign-batch",
         "Preflight and sign 1 to 16 PSBTs atomically.",
         object(
-            json!({"entries":{"type":"array","minItems":1,"maxItems":16,"items":entry},"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"dry_run":flag}),
+            json!({"entries":{"type":"array","minItems":1,"maxItems":16,"items":entry},"allow_unconfirmed_change":flag,"allow_observed_foreign_witness":flag,"keep_derivation":flag,"dry_run":flag}),
             &["entries"],
         ),
     );
@@ -1219,7 +1222,7 @@ fn tool_definitions(cli: &Cli) -> Vec<Value> {
             &["psbt"],
         ),
     );
-    add(Sale,"sale authorize","Authorize an explicitly acknowledged carrier disposal under verified proceeds and asset constraints.",object(json!({"psbt":text,"parent_psbt":text,"sighash":sale_sighash,"min_proceeds_sats":positive,"dispose_runes":strings,"dispose_inscriptions":strings,"ack_carrier_disposal":flag,"dry_run":flag}),&["psbt"]));
+    add(Sale,"sale authorize","Authorize an explicitly acknowledged carrier disposal under verified proceeds and asset constraints.",object(json!({"psbt":text,"parent_psbt":text,"sighash":sale_sighash,"min_proceeds_sats":positive,"dispose_runes":strings,"dispose_inscriptions":strings,"ack_carrier_disposal":flag,"keep_derivation":flag,"dry_run":flag}),&["psbt"]));
     let (mut legacy_send, mut batch) = rune_requests();
     legacy_send["properties"]["dry_run"] = flag.clone();
     batch["properties"]["dry_run"] = flag.clone();
@@ -1423,6 +1426,53 @@ mod tests {
         let built = build_tool_cli(&cli, "policy_show", &json!({})).expect("build cli");
         assert!(built.agent);
         assert_eq!(built.effective_policy_mode(), PolicyMode::Strict);
+
+        // Verify optional keep_derivation wiring on psbt_sign, psbt_sign_batch, and sale_authorize.
+        let psbt_sign_keep = build_tool_cli(
+            &cli,
+            "psbt_sign",
+            &json!({"psbt": "cHNidP8=", "keep_derivation": true}),
+        )
+        .expect("build psbt_sign");
+        assert!(matches!(
+            psbt_sign_keep.command,
+            Command::Psbt(PsbtArgs {
+                action: PsbtAction::Sign {
+                    keep_derivation: true,
+                    ..
+                }
+            })
+        ));
+        let psbt_batch_default = build_tool_cli(
+            &cli,
+            "psbt_sign_batch",
+            &json!({"entries": [{"id": "a", "psbt": "cHNidP8="}]}),
+        )
+        .expect("build psbt_sign_batch");
+        assert!(matches!(
+            psbt_batch_default.command,
+            Command::Psbt(PsbtArgs {
+                action: PsbtAction::SignBatch {
+                    keep_derivation: false,
+                    ..
+                }
+            })
+        ));
+        let sale_auth_keep = build_tool_cli(
+            &cli,
+            "sale_authorize",
+            &json!({"psbt": "cHNidP8=", "keep_derivation": true}),
+        )
+        .expect("build sale_authorize");
+        assert!(matches!(
+            sale_auth_keep.command,
+            Command::Sale(SaleArgs {
+                action: SaleAction::Authorize {
+                    keep_derivation: true,
+                    ..
+                }
+            })
+        ));
 
         // policy_show returns active spending policy.
         let pol_resp = handle_rpc_line(

@@ -825,10 +825,19 @@ fn psbt_derivation_privacy_stripping_and_keep_derivation() {
     );
     let signed_default = Psbt::deserialize(&default_bytes).unwrap();
     assert!(!signed_default.inputs[1].partial_sigs.is_empty());
-    assert!(signed_default.inputs[1].bip32_derivation.is_empty());
-    assert!(signed_default.inputs[1].tap_key_origins.is_empty());
-    assert!(signed_default.outputs[3].bip32_derivation.is_empty());
-    assert!(signed_default.xpub.is_empty());
+    assert_eq!(
+        signed_default.inputs[1].bip32_derivation,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(
+        signed_default.inputs[1].tap_key_origins,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(
+        signed_default.outputs[3].bip32_derivation,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(signed_default.xpub, std::collections::BTreeMap::new());
     assert_eq!(signed_default.inputs[0].tap_key_sig, Some(foreign_sig));
     assert_eq!(
         signed_default.inputs[0].bip32_derivation.get(&seller_pub),
@@ -922,10 +931,19 @@ fn psbt_derivation_privacy_stripping_and_keep_derivation() {
     );
     let batch_default_psbt = Psbt::deserialize(&batch_default_bytes).unwrap();
     assert!(!batch_default_psbt.inputs[1].partial_sigs.is_empty());
-    assert!(batch_default_psbt.inputs[1].bip32_derivation.is_empty());
-    assert!(batch_default_psbt.inputs[1].tap_key_origins.is_empty());
-    assert!(batch_default_psbt.outputs[3].bip32_derivation.is_empty());
-    assert!(batch_default_psbt.xpub.is_empty());
+    assert_eq!(
+        batch_default_psbt.inputs[1].bip32_derivation,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(
+        batch_default_psbt.inputs[1].tap_key_origins,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(
+        batch_default_psbt.outputs[3].bip32_derivation,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(batch_default_psbt.xpub, std::collections::BTreeMap::new());
     assert_eq!(batch_default_psbt.inputs[0].tap_key_sig, Some(foreign_sig));
     assert_eq!(
         batch_default_psbt.inputs[0]
@@ -1045,9 +1063,15 @@ fn psbt_derivation_privacy_stripping_and_keep_derivation() {
         sale_sig.sighash_type,
         TapSighashType::SinglePlusAnyoneCanPay
     );
-    assert!(sale_default_psbt.inputs[0].bip32_derivation.is_empty());
-    assert!(sale_default_psbt.inputs[0].tap_key_origins.is_empty());
-    assert!(sale_default_psbt.xpub.is_empty());
+    assert_eq!(
+        sale_default_psbt.inputs[0].bip32_derivation,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(
+        sale_default_psbt.inputs[0].tap_key_origins,
+        std::collections::BTreeMap::new()
+    );
+    assert_eq!(sale_default_psbt.xpub, std::collections::BTreeMap::new());
 
     let sale_keep = clean_cmd(&home)
         .env("ZINC_WALLET_KEY", &dek_hex)

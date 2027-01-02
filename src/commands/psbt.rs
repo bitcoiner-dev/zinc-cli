@@ -949,7 +949,7 @@ pub(crate) fn strip_wallet_derivation_metadata(
                 .input
                 .get(idx)
                 .is_some_and(|txin| owned_outpoints.contains(&txin.previous_output));
-            let script_owned = psbt.spend_utxo(idx).ok().is_some_and(|txout| {
+            let script_owned = psbt.spend_utxo(idx).is_ok_and(|txout| {
                 owned_scripts.contains(&hex::encode(txout.script_pubkey.as_bytes()))
             });
             let tap_key_owned = psbt.inputs[idx]
@@ -2520,7 +2520,10 @@ mod tests {
             assert_eq!(stripped.inputs[0].tap_key_origins.len(), 1);
 
             // Signed wallet input #1 has derivation cleared, sigs & scripts preserved.
-            assert!(stripped.inputs[1].bip32_derivation.is_empty());
+            assert_eq!(
+                stripped.inputs[1].bip32_derivation,
+                std::collections::BTreeMap::new()
+            );
             assert_eq!(stripped.inputs[1].partial_sigs.len(), 1);
             assert_eq!(
                 stripped.inputs[1].witness_script.as_ref(),
@@ -2532,7 +2535,10 @@ mod tests {
             );
 
             // Finalized wallet input #2 has tap_key_origins cleared, witness & Taproot tree preserved.
-            assert!(stripped.inputs[2].tap_key_origins.is_empty());
+            assert_eq!(
+                stripped.inputs[2].tap_key_origins,
+                std::collections::BTreeMap::new()
+            );
             assert_eq!(
                 stripped.inputs[2].final_script_witness.as_ref(),
                 Some(&final_witness)
@@ -2546,7 +2552,10 @@ mod tests {
             assert_eq!(stripped.inputs[3].bip32_derivation.len(), 1);
 
             // Outputs: wallet output cleared; mixed output strips only wallet_fp; foreign preserved.
-            assert!(stripped.outputs[0].bip32_derivation.is_empty());
+            assert_eq!(
+                stripped.outputs[0].bip32_derivation,
+                std::collections::BTreeMap::new()
+            );
             assert_eq!(stripped.outputs[1].bip32_derivation.len(), 1);
             assert!(stripped.outputs[1]
                 .bip32_derivation
@@ -2628,7 +2637,7 @@ mod tests {
         let allowed = derive_psbt_policy_for_inputs(&owned_default, Some(&[0]));
         assert!(allowed.safe_to_send, "reasons={:?}", allowed.policy_reasons);
         assert_eq!(allowed.inscription_risk, "none");
-        assert!(allowed.policy_reasons.is_empty());
+        assert_eq!(allowed.policy_reasons, Vec::<String>::new());
         assert!(!strict_mode_should_block(&allowed));
 
         // Case 2: Output 0 is OP_RETURN and first non-OP_RETURN output #1 is wallet-owned -> allowed!
